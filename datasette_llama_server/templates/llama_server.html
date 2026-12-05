@@ -8,50 +8,62 @@
 
 {% block content %}
 <div class="llama-server" id="llama-server" data-api-base="{{ api_base }}">
-  <h1>Local models</h1>
-  <p>Run GGUF models on this machine with llama.cpp's <code>llama-server</code> and make them available to Datasette Agent.</p>
+  <header class="ls-page-head">
+    <h1>Local models</h1>
+    <p class="ls-lede">Run GGUF models on this machine with llama.cpp's <code>llama-server</code> and make them available to Datasette Agent.</p>
+  </header>
 
   <p id="ls-announce" class="ls-announce" role="status" aria-live="polite"></p>
-  <p id="ls-error" class="ls-error" role="alert" hidden></p>
+  <p id="ls-error" class="ls-callout ls-callout-bad ls-error" role="alert" hidden></p>
 
-  <section aria-labelledby="ls-server-heading">
+  <section class="ls-section" aria-labelledby="ls-server-heading">
     <h2 id="ls-server-heading">Server</h2>
-    <div id="ls-server"><p>Loading status...</p></div>
-    <details id="ls-log-details">
-      <summary>Server log</summary>
-      <pre id="ls-log" class="ls-log" tabindex="0"></pre>
-    </details>
+    <div class="ls-panel">
+      <div id="ls-server-summary" class="ls-server-summary"><p class="ls-muted">Loading status...</p></div>
+      <div id="ls-server-guidance"></div>
+      <details id="ls-details" class="ls-more">
+        <summary>Server details</summary>
+        <dl id="ls-details-list" class="ls-details"></dl>
+      </details>
+      <details id="ls-log-details" class="ls-more">
+        <summary>Server log</summary>
+        <pre id="ls-log" class="ls-log" tabindex="0"></pre>
+      </details>
+    </div>
   </section>
 
-  <section aria-labelledby="ls-models-heading">
-    <h2 id="ls-models-heading">Installed models</h2>
-    <p id="ls-disk" class="ls-disk"></p>
-    <div id="ls-router-note" class="ls-note" hidden></div>
-    <div id="ls-agent-note" class="ls-note"></div>
-    <div id="ls-models"></div>
+  <section class="ls-section" aria-labelledby="ls-models-heading">
+    <h2 id="ls-models-heading">Models</h2>
+    <div id="ls-disk" class="ls-disk"></div>
+    <div id="ls-router-note" class="ls-callout ls-callout-info" hidden></div>
+    <div id="ls-agent-note" class="ls-agent-note"></div>
+    <div id="ls-models" class="ls-cards"></div>
   </section>
 
-  <section id="ls-install-section" aria-labelledby="ls-install-heading">
-    <h2 id="ls-install-heading">Install a model from Hugging Face</h2>
-    <p id="ls-install-unavailable" class="ls-note" hidden></p>
+  <section id="ls-install-section" class="ls-section" aria-labelledby="ls-install-heading">
+    <h2 id="ls-install-heading">Install a model</h2>
+    <p id="ls-install-unavailable" class="ls-callout ls-callout-info" hidden></p>
     <div id="ls-install-body">
-      <p>Datasette Agent needs a model that can call tools, so search results only include models whose chat template supports tool calls.</p>
-      <form id="ls-search-form" class="ls-form" role="search">
-        <label for="ls-search-q">Search GGUF models</label>
-        <input type="search" id="ls-search-q" name="q" placeholder="qwen, gemma, llama..." autocomplete="off">
-        <button type="submit">Search</button>
-        <label class="ls-checkbox"><input type="checkbox" id="ls-show-all"> Show models without tool calling support</label>
+      <p class="ls-muted">Datasette Agent needs a model that can call tools, so search only shows models whose chat template supports tool calls.</p>
+      <form id="ls-search-form" class="ls-field" role="search">
+        <label for="ls-search-q" class="ls-label">Search Hugging Face</label>
+        <div class="ls-input-row">
+          <input type="search" id="ls-search-q" name="q" class="ls-input" placeholder="qwen, gemma, llama..." autocomplete="off">
+          <button type="submit" class="ls-btn ls-btn-primary">Search</button>
+        </div>
+        <label class="ls-check"><input type="checkbox" id="ls-show-all"> Show models without tool calling support</label>
       </form>
-      <p id="ls-search-status" class="ls-muted" aria-live="polite"></p>
-      <div id="ls-search-results"></div>
-      <div id="ls-quant-picker" class="ls-quant-picker" hidden></div>
+      <p id="ls-search-status" class="ls-search-status" aria-live="polite"></p>
+      <div id="ls-search-results" class="ls-cards" hidden></div>
 
-      <form id="ls-direct-form" class="ls-form">
-        <label for="ls-direct">Or install by name</label>
-        <input type="text" id="ls-direct" placeholder="user/repo or user/repo:Q4_K_M" autocomplete="off" spellcheck="false" aria-describedby="ls-direct-help">
-        <button type="submit">Install</button>
+      <form id="ls-direct-form" class="ls-field ls-direct">
+        <label for="ls-direct" class="ls-label">Or install by name</label>
+        <div class="ls-input-row">
+          <input type="text" id="ls-direct" class="ls-input" placeholder="user/repo:Q4_K_M" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="ls-direct-help">
+          <button type="submit" class="ls-btn">Install</button>
+        </div>
+        <p id="ls-direct-help" class="ls-hint">Use <code>user/repo</code> or <code>user/repo:QUANT</code>. Without a quantization llama-server picks <code>Q4_K_M</code>, or the first file in the repository if there is no <code>Q4_K_M</code>.</p>
       </form>
-      <p id="ls-direct-help" class="ls-muted">Without a quantization llama-server picks <code>Q4_K_M</code>, or the first file in the repository if there is no <code>Q4_K_M</code>.</p>
     </div>
   </section>
 </div>

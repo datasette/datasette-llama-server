@@ -1,194 +1,698 @@
-.llama-server section {
-  margin: 1.5em 0;
+/* Colours, radii and button treatment follow Datasette's app.css */
+.llama-server {
+  --ls-ink: #111a35;
+  --ls-muted: #5c6878;
+  --ls-rule: #d8e6f5;
+  --ls-card: #ffffff;
+  --ls-paper: #eef6ff;
+  --ls-accent: #007bff;
+  --ls-accent-end: #4e79c7;
+  --ls-good: #17693a;
+  --ls-good-bg: #e2f3e8;
+  --ls-warn: #7a4f00;
+  --ls-warn-bg: #fdf3dc;
+  --ls-warn-rule: #e9c46a;
+  --ls-bad: #b42318;
+  --ls-bad-bg: #fdecea;
+  --ls-bad-rule: #f1aaa3;
+  --ls-idle: #8592a3;
+  --ls-radius: 0.5rem;
+  --ls-gap: 1rem;
+  max-width: 56rem;
+  color: var(--ls-ink);
+  padding-bottom: 2rem;
 }
-.llama-server .ls-muted {
-  color: #666;
+.llama-server *,
+.llama-server *::before,
+.llama-server *::after {
+  box-sizing: border-box;
+}
+.llama-server [hidden] {
+  display: none !important;
+}
+.llama-server code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.9em;
+}
+
+/* Page rhythm */
+.llama-server .ls-page-head h1 {
+  margin: 1rem 0 0.25rem;
+}
+.llama-server .ls-lede {
+  margin: 0 0 1rem;
+  color: var(--ls-muted);
+}
+.llama-server .ls-section {
+  margin: 2rem 0 0;
+}
+.llama-server .ls-section > h2 {
+  font-size: 1.25rem;
+  margin: 0 0 0.75rem;
+  padding-bottom: 0.35rem;
+  border-bottom: 1px solid var(--ls-rule);
+}
+.llama-server p {
+  margin: 0.5rem 0;
+}
+.llama-server .ls-muted,
+.llama-server .ls-hint {
+  color: var(--ls-muted);
+}
+.llama-server .ls-hint {
+  font-size: 0.875rem;
+  margin: 0.35rem 0 0;
+}
+
+/* Messages */
+.llama-server .ls-announce {
+  margin: 0.75rem 0;
+  padding: 0.5rem 0.75rem;
+  border-radius: var(--ls-radius);
+  background: var(--ls-paper);
+  border: 1px solid var(--ls-rule);
 }
 .llama-server .ls-announce:empty {
   display: none;
 }
-.llama-server .ls-announce {
-  padding: 0.4em 0.6em;
-  background: #eef6ee;
-  border-left: 4px solid #4a8a4a;
+.llama-server .ls-callout {
+  margin: 0.75rem 0;
+  padding: 0.65rem 0.85rem;
+  border-radius: var(--ls-radius);
+  border: 1px solid var(--ls-rule);
+  background: var(--ls-paper);
 }
-.llama-server .ls-error {
-  padding: 0.4em 0.6em;
-  background: #fdecec;
-  border-left: 4px solid #b33;
-  white-space: pre-wrap;
+.llama-server .ls-callout > :first-child {
+  margin-top: 0;
 }
-.llama-server .ls-note {
-  padding: 0.5em 0.75em;
-  margin: 0.75em 0;
-  background: #f4f6fa;
-  border-left: 4px solid #8796b0;
+.llama-server .ls-callout > :last-child {
+  margin-bottom: 0;
 }
-.llama-server .ls-note:empty {
-  display: none;
-}
-.llama-server .ls-note p {
-  margin: 0.3em 0;
-}
-.llama-server .ls-state {
+.llama-server .ls-callout-title {
   font-weight: bold;
 }
-.llama-server .ls-state-running {
-  color: #2a6a2a;
+.llama-server .ls-callout-bad {
+  background: var(--ls-bad-bg);
+  border-color: var(--ls-bad-rule);
 }
-.llama-server .ls-state-failed,
-.llama-server .ls-state-not_found {
-  color: #a22;
+.llama-server .ls-callout-warn {
+  background: var(--ls-warn-bg);
+  border-color: var(--ls-warn-rule);
+}
+.llama-server .ls-error {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Panels and cards */
+.llama-server .ls-panel,
+.llama-server .ls-card {
+  background: var(--ls-card);
+  border: 1px solid var(--ls-rule);
+  border-radius: var(--ls-radius);
+  padding: 0.85rem 1rem;
+}
+.llama-server .ls-cards {
+  display: grid;
+  gap: 0.75rem;
+}
+.llama-server .ls-card-enabled {
+  border-color: #9cc3f0;
+  box-shadow: inset 3px 0 0 var(--ls-accent);
+}
+.llama-server .ls-card-missing {
+  border-style: dashed;
+}
+.llama-server .ls-empty {
+  padding: 1rem;
+  border: 1px dashed var(--ls-rule);
+  border-radius: var(--ls-radius);
+  color: var(--ls-muted);
+  text-align: center;
+}
+
+/* Server summary */
+.llama-server .ls-server-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+}
+.llama-server .ls-server-line {
+  flex: 1 1 14rem;
+  margin: 0;
+  color: var(--ls-muted);
+  overflow-wrap: anywhere;
+}
+.llama-server .ls-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.2rem 0.7rem;
+  border-radius: 999px;
+  font-weight: bold;
+  font-size: 0.9rem;
+  background: #eef1f5;
+  color: #3d4756;
+  white-space: nowrap;
+}
+.llama-server .ls-dot {
+  width: 0.6rem;
+  height: 0.6rem;
+  border-radius: 50%;
+  background: var(--ls-idle);
+  flex: none;
+}
+.llama-server .ls-tone-good {
+  background: var(--ls-good-bg);
+  color: var(--ls-good);
+}
+.llama-server .ls-tone-good .ls-dot {
+  background: #22a35a;
+}
+.llama-server .ls-tone-warn {
+  background: var(--ls-warn-bg);
+  color: var(--ls-warn);
+}
+.llama-server .ls-tone-warn .ls-dot {
+  background: #e0a100;
+}
+.llama-server .ls-tone-bad {
+  background: var(--ls-bad-bg);
+  color: var(--ls-bad);
+}
+.llama-server .ls-tone-bad .ls-dot {
+  background: #d92d20;
+}
+.llama-server #ls-server-guidance:empty {
+  display: none;
+}
+.llama-server .ls-more {
+  margin-top: 0.75rem;
+  border-top: 1px solid var(--ls-rule);
+  padding-top: 0.5rem;
+}
+.llama-server .ls-more summary {
+  cursor: pointer;
+  color: #276890;
+  padding: 0.35rem 0;
+  min-height: 2.5rem;
+  display: flex;
+  align-items: center;
+}
+.llama-server .ls-more summary::before {
+  content: "\25B8";
+  display: inline-block;
+  width: 1.1em;
+}
+.llama-server .ls-more[open] summary::before {
+  content: "\25BE";
+}
+.llama-server .ls-more summary::-webkit-details-marker {
+  display: none;
 }
 .llama-server dl.ls-details {
   display: grid;
-  grid-template-columns: max-content 1fr;
-  gap: 0.2em 1em;
-  margin: 0.75em 0;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 0.35rem 1rem;
+  margin: 0.5rem 0;
+  font-size: 0.9rem;
 }
 .llama-server dl.ls-details dt {
   font-weight: bold;
 }
 .llama-server dl.ls-details dd {
   margin: 0;
+  min-width: 0;
   overflow-wrap: anywhere;
 }
 .llama-server .ls-log {
-  max-height: 24em;
+  margin: 0.5rem 0 0;
+  max-height: 22rem;
   overflow: auto;
-  font-size: 0.8em;
-  background: #f6f6f6;
-  padding: 0.5em;
+  font-size: 0.78rem;
+  line-height: 1.45;
+  background: #f4f6f8;
+  border-radius: 0.3rem;
+  padding: 0.6rem;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.llama-server .ls-table-wrap {
-  overflow-x: auto;
+
+/* Disk meter */
+.llama-server .ls-disk {
+  margin: 0 0 0.75rem;
 }
-.llama-server table.ls-models {
-  border-collapse: collapse;
-  width: 100%;
+.llama-server .ls-disk-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0 1rem;
+  font-size: 0.9rem;
 }
-.llama-server table.ls-models th,
-.llama-server table.ls-models td {
-  text-align: left;
-  vertical-align: top;
-  padding: 0.4em 0.6em;
-  border-bottom: 1px solid #ddd;
+.llama-server .ls-disk-label {
+  font-weight: bold;
 }
-.llama-server .ls-model-id {
-  font-family: monospace;
+.llama-server .ls-meter {
+  height: 0.5rem;
+  margin: 0.3rem 0;
+  border-radius: 999px;
+  background: #e3e9f0;
+  overflow: hidden;
+}
+.llama-server .ls-meter-used {
+  height: 100%;
+  background: #6f8fb3;
+}
+.llama-server .ls-meter-full .ls-meter-used {
+  background: #d9822b;
+}
+.llama-server .ls-disk-path {
+  font-size: 0.8rem;
+  color: var(--ls-muted);
+  margin: 0;
   overflow-wrap: anywhere;
 }
-.llama-server .ls-sub {
-  display: block;
-  font-size: 0.8em;
-  color: #666;
-  overflow-wrap: anywhere;
+.llama-server .ls-agent-note {
+  font-size: 0.9rem;
+  color: var(--ls-muted);
+  margin: 0 0 0.75rem;
+}
+.llama-server .ls-agent-note p {
+  margin: 0.2rem 0;
+}
+
+/* Model cards */
+.llama-server .ls-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.25rem 0.5rem;
+}
+.llama-server .ls-model-name {
+  margin: 0;
+  font-size: 1.05rem;
+  line-height: 1.35;
+  font-weight: bold;
+  overflow-wrap: break-word;
+  min-width: 0;
+}
+.llama-server .ls-model-name a {
+  text-decoration: none;
+}
+.llama-server .ls-model-name a:hover,
+.llama-server .ls-model-name a:focus {
+  text-decoration: underline;
+}
+.llama-server .ls-quant {
+  display: inline-block;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.8rem;
+  font-weight: bold;
+  padding: 0.05rem 0.45rem;
+  border-radius: 0.3rem;
+  background: var(--ls-paper);
+  border: 1px solid var(--ls-rule);
+  white-space: nowrap;
+}
+.llama-server .ls-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  margin: 0.4rem 0 0;
+}
+.llama-server .ls-badges:empty {
+  display: none;
 }
 .llama-server .ls-badge {
   display: inline-block;
-  font-size: 0.75em;
-  padding: 0.05em 0.45em;
-  margin: 0.15em 0.3em 0 0;
-  border-radius: 0.8em;
-  background: #e8e8e8;
-  color: #333;
-  white-space: nowrap;
+  font-size: 0.75rem;
+  line-height: 1.5;
+  padding: 0 0.5rem;
+  border-radius: 999px;
+  background: #eef1f5;
+  color: #3d4756;
 }
 .llama-server .ls-badge-good {
-  background: #dff0df;
-  color: #245024;
+  background: var(--ls-good-bg);
+  color: var(--ls-good);
 }
 .llama-server .ls-badge-warn {
-  background: #fbeccd;
-  color: #6a4a00;
+  background: var(--ls-warn-bg);
+  color: var(--ls-warn);
 }
 .llama-server .ls-badge-bad {
-  background: #f8dada;
-  color: #7a1f1f;
+  background: var(--ls-bad-bg);
+  color: var(--ls-bad);
+}
+.llama-server .ls-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.15rem 0;
+  margin: 0.45rem 0 0;
+  font-size: 0.9rem;
+  color: var(--ls-muted);
+}
+.llama-server .ls-meta > span:not(:last-child)::after {
+  content: "\00B7";
+  margin: 0 0.45rem;
+  color: #a5afbc;
+}
+.llama-server .ls-status {
+  color: var(--ls-ink);
+  font-weight: bold;
+}
+.llama-server .ls-status-good {
+  color: var(--ls-good);
+}
+.llama-server .ls-status-warn {
+  color: var(--ls-warn);
+}
+.llama-server .ls-status-bad {
+  color: var(--ls-bad);
+}
+.llama-server .ls-llm-id {
+  margin: 0.35rem 0 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.75rem;
+  color: var(--ls-muted);
+  overflow-wrap: anywhere;
+}
+.llama-server .ls-card-note {
+  margin: 0.45rem 0 0;
+  font-size: 0.9rem;
+}
+.llama-server .ls-progress-block {
+  margin: 0.6rem 0 0;
+}
+.llama-server .ls-progress-text {
+  font-size: 0.85rem;
+  color: var(--ls-muted);
+  margin: 0.25rem 0 0;
 }
 .llama-server progress {
-  width: 10em;
-  max-width: 100%;
+  -webkit-appearance: none;
+  appearance: none;
   display: block;
+  width: 100%;
+  height: 0.5rem;
+  border: none;
+  border-radius: 999px;
+  background: #e3e9f0;
+  overflow: hidden;
 }
-.llama-server .ls-actions button {
-  margin: 0 0.3em 0.3em 0;
+.llama-server progress::-webkit-progress-bar {
+  background: #e3e9f0;
+  border-radius: 999px;
 }
-.llama-server .ls-loading::before {
-  content: "";
-  display: inline-block;
-  width: 0.8em;
-  height: 0.8em;
-  margin-right: 0.35em;
-  border: 2px solid #999;
-  border-top-color: transparent;
-  border-radius: 50%;
-  vertical-align: -0.1em;
-  animation: ls-spin 0.9s linear infinite;
+.llama-server progress::-webkit-progress-value {
+  background: var(--ls-accent);
+  border-radius: 999px;
+  transition: width 0.4s ease;
 }
-@media (prefers-reduced-motion: reduce) {
-  .llama-server .ls-loading::before {
-    animation: none;
-  }
+.llama-server progress::-moz-progress-bar {
+  background: var(--ls-accent);
+  border-radius: 999px;
 }
-@keyframes ls-spin {
-  to {
-    transform: rotate(360deg);
-  }
+/* Loading has no byte counts: a static striped bar, no animation */
+.llama-server progress:indeterminate {
+  background: repeating-linear-gradient(
+    -45deg,
+    #c9dcf3 0 0.5rem,
+    #e3e9f0 0.5rem 1rem
+  );
 }
-.llama-server .ls-form {
+.llama-server progress:indeterminate::-webkit-progress-bar {
+  background: transparent;
+}
+.llama-server progress:indeterminate::-moz-progress-bar {
+  background: transparent;
+}
+.llama-server .ls-card-foot {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.5em;
-  margin: 0.75em 0;
+  gap: 0.5rem 1rem;
+  margin-top: 0.75rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid #edf2f8;
 }
-.llama-server .ls-form input[type="search"],
-.llama-server .ls-form input[type="text"] {
-  flex: 1 1 16em;
+.llama-server .ls-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-left: auto;
+}
+.llama-server .ls-actions .ls-btn-danger {
+  margin-left: 0.75rem;
+}
+
+/* Switch: a real checkbox with role="switch", restyled */
+.llama-server .ls-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.6rem;
+  min-height: 2.5rem;
+  cursor: pointer;
+  font-weight: bold;
+  font-size: 0.95rem;
+}
+.llama-server .ls-switch input {
+  -webkit-appearance: none;
+  appearance: none;
+  flex: none;
+  position: relative;
+  width: 2.6rem;
+  height: 1.5rem;
+  margin: 0;
+  border-radius: 999px;
+  background: #c3ccd7;
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+.llama-server .ls-switch input::before {
+  content: "";
+  position: absolute;
+  top: 0.1875rem;
+  left: 0.1875rem;
+  width: 1.125rem;
+  height: 1.125rem;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+  transition: transform 0.15s ease;
+}
+.llama-server .ls-switch input:checked {
+  background: var(--ls-accent);
+}
+.llama-server .ls-switch input:checked::before {
+  transform: translateX(1.1rem);
+}
+.llama-server .ls-switch input:focus-visible {
+  outline: 2px solid var(--ls-accent);
+  outline-offset: 2px;
+}
+.llama-server .ls-switch-hint {
+  display: block;
+  font-weight: normal;
+  font-size: 0.8rem;
+  color: var(--ls-muted);
+}
+
+/* Buttons, after Datasette's .core button styles */
+.llama-server .ls-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 2.25rem;
+  padding: 0.45em 0.9em;
+  font: inherit;
+  font-size: 0.9rem;
+  line-height: 1.2;
+  border: 1px solid var(--ls-accent);
+  border-radius: 0.25rem;
+  background: #fff;
+  color: var(--ls-accent);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.llama-server .ls-btn:hover {
+  background: #f0f6ff;
+}
+.llama-server .ls-btn:focus-visible {
+  outline: 2px solid var(--ls-accent);
+  outline-offset: 2px;
+}
+.llama-server .ls-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.llama-server .ls-btn-primary {
+  color: #fff;
+  background: linear-gradient(180deg, var(--ls-accent) 0%, var(--ls-accent-end) 100%);
+}
+.llama-server .ls-btn-primary:hover {
+  background: linear-gradient(180deg, #006ae0 0%, #4169b3 100%);
+}
+.llama-server .ls-btn-danger {
+  color: var(--ls-bad);
+  border-color: #e3a29b;
+}
+.llama-server .ls-btn-danger:hover {
+  background: var(--ls-bad-bg);
+  border-color: var(--ls-bad);
+}
+
+/* Forms */
+.llama-server .ls-field {
+  margin: 1rem 0;
+}
+.llama-server .ls-label {
+  display: block;
+  font-weight: bold;
+  margin: 0 0 0.35rem;
+}
+.llama-server .ls-input-row {
+  display: flex;
+  gap: 0.5rem;
+}
+.llama-server .ls-input {
+  flex: 1 1 auto;
   min-width: 0;
-  padding: 0.3em;
+  min-height: 2.25rem;
+  padding: 0.45rem 0.6rem;
+  font: inherit;
+  border: 1px solid #c4cdd8;
+  border-radius: 0.25rem;
+  background: #fff;
 }
-.llama-server .ls-checkbox {
-  flex-basis: 100%;
+.llama-server .ls-input:focus {
+  outline: 2px solid #9cc3f0;
+  outline-offset: 0;
+  border-color: var(--ls-accent);
 }
-.llama-server ul.ls-results {
-  list-style: none;
-  padding: 0;
-  margin: 0.5em 0;
+.llama-server .ls-check {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 2.5rem;
+  margin-top: 0.35rem;
+  cursor: pointer;
 }
-.llama-server ul.ls-results li {
-  padding: 0.5em 0;
-  border-bottom: 1px solid #ddd;
+.llama-server .ls-check input {
+  width: 1.1rem;
+  height: 1.1rem;
+  margin: 0;
+  flex: none;
 }
-.llama-server ul.ls-results li.ls-selected {
-  background: #f4f6fa;
+.llama-server .ls-search-status {
+  font-size: 0.9rem;
+  color: var(--ls-muted);
 }
-.llama-server .ls-quant-picker {
-  border: 1px solid #ccd;
-  padding: 0.75em 1em;
-  margin: 0.75em 0;
+.llama-server .ls-search-status:empty {
+  display: none;
 }
-.llama-server .ls-quant-picker fieldset {
+.llama-server #ls-search-results {
+  margin-bottom: 1.5rem;
+}
+.llama-server .ls-direct {
+  margin-top: 1.5rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--ls-rule);
+}
+
+/* Quantization picker, inside a search result card */
+.llama-server .ls-picker {
+  margin-top: 0.75rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid #edf2f8;
+}
+.llama-server .ls-picker fieldset {
   border: none;
+  margin: 0;
   padding: 0;
-  margin: 0.5em 0;
+  min-width: 0;
+}
+.llama-server .ls-picker legend {
+  font-weight: bold;
+  padding: 0;
+  margin-bottom: 0.4rem;
 }
 .llama-server .ls-quant-list {
-  max-height: 20em;
-  overflow-y: auto;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(14rem, 1fr));
+  gap: 0.35rem;
 }
-.llama-server .ls-quant-list label {
+.llama-server .ls-quant-option {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 2.5rem;
+  padding: 0.3rem 0.6rem;
+  border: 1px solid var(--ls-rule);
+  border-radius: 0.3rem;
+  cursor: pointer;
+}
+.llama-server .ls-quant-option:has(input:checked) {
+  border-color: var(--ls-accent);
+  background: var(--ls-paper);
+}
+.llama-server .ls-quant-option input {
+  margin: 0;
+  flex: none;
+}
+.llama-server .ls-quant-option code {
+  font-weight: bold;
+}
+.llama-server .ls-quant-size {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.llama-server .ls-quant-extra {
   display: block;
-  padding: 0.15em 0;
+  font-size: 0.75rem;
+  color: var(--ls-muted);
 }
-.llama-server .ls-warning {
-  padding: 0.4em 0.6em;
-  background: #fbeccd;
-  border-left: 4px solid #c08a00;
+.llama-server .ls-picker-total {
+  font-weight: bold;
+  margin: 0.75rem 0 0;
+  overflow-wrap: anywhere;
 }
-.llama-server .ls-warning:empty {
-  display: none;
+
+@media (max-width: 640px) {
+  .llama-server .ls-btn,
+  .llama-server .ls-input {
+    min-height: 2.75rem;
+  }
+  .llama-server .ls-panel,
+  .llama-server .ls-card {
+    padding: 0.75rem 0.85rem;
+  }
+  .llama-server .ls-card-foot {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .llama-server .ls-actions {
+    margin-left: 0;
+  }
+  .llama-server .ls-actions .ls-btn-danger {
+    margin-left: auto;
+  }
+  .llama-server dl.ls-details {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0 0;
+  }
+  .llama-server dl.ls-details dd {
+    margin-bottom: 0.5rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .llama-server .ls-switch input,
+  .llama-server .ls-switch input::before,
+  .llama-server progress::-webkit-progress-value {
+    transition: none;
+  }
 }

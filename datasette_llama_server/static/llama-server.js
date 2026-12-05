@@ -26,7 +26,11 @@
   let lastModelStatuses = new Map();
   const toolSupport = new Map();
   let searchResults = null;
+  let searchInstalledKey = null;
   let quantChoice = null;
+  // The open quantization picker; moved between result cards, never rebuilt by polling
+  const picker = document.createElement("div");
+  picker.className = "ls-picker";
 
   // DOM helpers
 
@@ -59,6 +63,25 @@
     return el("span", { class: "ls-badge" + (kind ? " ls-badge-" + kind : ""), text });
   }
 
+  function button(label, attrs) {
+    const { variant, ...rest } = attrs || {};
+    return el("button", {
+      type: "button",
+      class: "ls-btn" + (variant ? " ls-btn-" + variant : ""),
+      text: label,
+      ...rest,
+    });
+  }
+
+  // Text that may only wrap after / - _ : so names never break mid-word
+  function breakable(text) {
+    const frag = document.createDocumentFragment();
+    for (const piece of String(text).split(/(?<=[\/\-_:])/)) {
+      frag.append(document.createTextNode(piece), document.createElement("wbr"));
+    }
+    return frag;
+  }
+
   function formatBytes(bytes) {
     if (bytes === null || bytes === undefined || isNaN(bytes)) return null;
     const units = ["B", "KB", "MB", "GB", "TB"];
@@ -79,6 +102,24 @@
     return String(n);
   }
 
+  function timeAgo(iso) {
+    const then = Date.parse(iso);
+    if (isNaN(then)) return null;
+    const seconds = Math.max(0, Math.round((Date.now() - then) / 1000));
+    if (seconds < 60) return "just now";
+    const minutes = Math.round(seconds / 60);
+    if (minutes < 60) return minutes + (minutes === 1 ? " minute ago" : " minutes ago");
+    const hours = Math.round(minutes / 60);
+    if (hours < 48) return hours + (hours === 1 ? " hour ago" : " hours ago");
+    const days = Math.round(hours / 24);
+    return days + " days ago";
+  }
+
+  function localTime(iso) {
+    const then = new Date(iso);
+    return isNaN(then.getTime()) ? iso : then.toLocaleString();
+  }
+
   function announce(message) {
     $("ls-announce").textContent = message;
   }
@@ -89,8 +130,13 @@
     box.hidden = !message;
   }
 
+  function splitId(modelId) {
+    const i = modelId.indexOf(":");
+    return i === -1 ? [modelId, null] : [modelId.slice(0, i), modelId.slice(i + 1) || null];
+  }
+
   function repoOf(modelId) {
-    return modelId.split(":")[0];
+    return splitId(modelId)[0];
   }
 
   function hfRepoPath(repo) {
@@ -102,9 +148,9 @@
     const active = document.activeElement;
     const key = active && active.dataset ? active.dataset.focusKey : null;
     render();
-    if (key) {
+    if (key && document.activeElement !== active) {
       const again = root.querySelector('[data-focus-key="' + CSS.escape(key) + '"]');
-      if (again) again.focus();
+      if (again) again.focus({ preventScroll: true });
     }
   }
 
@@ -235,7 +281,8 @@
       renderNotes();
       renderModels();
       renderInstallAvailability();
-      if (searchResults) renderSearchResults();
+      const installedKey = installedRepos().join("\n");
+      if (searchResults && installedKey !== searchInstalledKey) renderSearchResults();
       if (quantChoice) updateQuantWarning();
     });
     announceChanges();
@@ -243,7 +290,7 @@
 
   function announceChanges() {
     if (lastState !== null && lastState !== status.state) {
-      announce("llama-server is now " + stateLabel(status.state).toLowerCase() + ".");
+      announce("llama-server is now " + STATES[status.state].label.toLowerCase() + ".");
     }
     lastState = status.state;
     const current = new Map();
@@ -257,19 +304,18 @@
     lastModelStatuses = current;
   }
 
-  function stateLabel(state) {
-    return (
-      {
-        not_started: "Not started",
-        not_found: "Not installed",
-        stopped: "Stopped",
-        starting: "Starting",
-        running: "Running",
-        stopping: "Stopping",
-        failed: "Failed",
-      }[state] || state
-    );
-  }
+  const STATES = new Proxy(
+    {
+      not_started: { label: "Not started", tone: "idle" },
+      not_found: { label: "Not installed", tone: "bad" },
+      stopped: { label: "Stopped", tone: "idle" },
+      starting: { label: "Starting", tone: "warn" },
+      running: { label: "Running", tone: "good" },
+      stopping: { label: "Stopping", tone: "warn" },
+      failed: { label: "Failed", tone: "bad" },
+    },
+    { get: (target, key) => target[key] || { label: String(key), tone: "idle" } }
+  );
 
   function isExternal() {
     return status && status.mode === "external";
@@ -282,8 +328,8 @@
   function sourceLabel(source) {
     return (
       {
-        config: "plugin configuration (path)",
-        companion: "datasette-llama-server-mac package",
+        config: "set by the path option",
+        companion: "from the datasette-llama-server-mac package",
         path: "found on PATH",
       }[source] || source
     );
@@ -291,22 +337,97 @@
 
   function renderServer() {
     const s = status;
-    const parts = [];
-    parts.push(
-      el(
-        "p",
-        {},
-        "Status: ",
-        el("span", { class: "ls-state ls-state-" + s.state, text: stateLabel(s.state) }),
-        s.state === "starting" ? el("span", { class: "ls-loading", "aria-hidden": "true" }) : null
-      )
+    const state = STATES[s.state];
+    const pill = el(
+      "span",
+      { class: "ls-pill ls-tone-" + state.tone },
+      el("span", { class: "ls-dot", "aria-hidden": "true" }),
+      state.label
     );
-    parts.push(...guidance(s));
+    const facts = [];
+    if (isExternal() && s.base_url) facts.push(s.base_url);
+    if (s.build_info) facts.push("build " + s.build_info);
+    if (s.state === "running" && s.started_at) {
+      const ago = timeAgo(s.started_at);
+      if (ago) facts.push((isExternal() ? "connected " : "started ") + ago);
+    }
+    if (s.state === "stopped" && !isExternal()) facts.push("starts on first use");
+    const line = el("p", { class: "ls-server-line", text: facts.join(" · ") });
 
-    const details = el("dl", { class: "ls-details" });
+    let control = null;
+    if (["stopped", "failed"].includes(s.state)) {
+      control = button(isExternal() ? "Connect" : "Start llama-server", {
+        variant: "primary",
+        "data-focus-key": "server-start",
+        onclick: startServer,
+      });
+    } else if (s.state === "running") {
+      control = button(isExternal() ? "Reconnect" : "Restart", {
+        "aria-label": isExternal() ? "Reconnect to llama-server" : "Restart llama-server",
+        "data-focus-key": "server-restart",
+        onclick: restartServer,
+      });
+    }
+    replace($("ls-server-summary"), pill, line, control);
+    replace($("ls-server-guidance"), guidance(s));
+    renderDetails(s);
+  }
+
+  function guidance(s) {
+    const callout = (tone, title, ...body) =>
+      el(
+        "div",
+        { class: "ls-callout ls-callout-" + tone },
+        title ? el("p", { class: "ls-callout-title", text: title }) : null,
+        ...body
+      );
+    const p = (...children) => el("p", {}, ...children);
+    switch (s.state) {
+      case "not_started":
+        return callout("info", null, p("The plugin has not finished starting up yet."));
+      case "not_found":
+        return callout(
+          "bad",
+          "llama-server is not installed",
+          p(s.error || "llama-server was not found."),
+          p(
+            "Install llama.cpp, which provides llama-server: on macOS run ",
+            code("brew install llama.cpp"),
+            ", then restart Datasette. Or set the ",
+            code("path"),
+            " option in the datasette-llama-server plugin configuration to an existing llama-server binary."
+          )
+        );
+      case "stopped":
+        return callout(
+          "info",
+          null,
+          p(
+            isExternal()
+              ? "Not connected to the external llama-server."
+              : "llama-server is not running. It starts automatically the first time a prompt is sent to one of its models."
+          )
+        );
+      case "starting":
+        return callout("info", null, p("Starting llama-server. This usually takes a few seconds."));
+      case "failed":
+        return callout(
+          "bad",
+          isExternal() ? "Could not connect to llama-server" : "llama-server failed",
+          p(s.error || "llama-server stopped unexpectedly."),
+          p("The server log below has the details. Fix the problem, then start it again.")
+        );
+      default:
+        return null;
+    }
+  }
+
+  function renderDetails(s) {
+    const list = $("ls-details-list");
+    const items = [];
     const add = (label, ...value) => {
       if (value.every((v) => v === null || v === undefined || v === "")) return;
-      details.append(el("dt", { text: label }), el("dd", {}, ...value));
+      items.push(el("dt", { text: label }), el("dd", {}, ...value));
     };
     add("Mode", isExternal() ? "External server (base_url)" : "Managed by Datasette");
     if (isExternal()) add("Server URL", s.base_url ? code(s.base_url) : null);
@@ -315,7 +436,7 @@
       add(
         "Binary",
         s.binary_path ? code(s.binary_path) : null,
-        s.binary_source ? el("span", { class: "ls-sub", text: sourceLabel(s.binary_source) }) : null
+        s.binary_source ? el("span", { class: "ls-muted", text: " (" + sourceLabel(s.binary_source) + ")" }) : null
       );
       add("Port", s.port !== null && s.port !== undefined ? String(s.port) : null);
       add("Process ID", s.pid ? String(s.pid) : null);
@@ -323,73 +444,10 @@
     if (s.router !== null && s.router !== undefined) {
       add("Type", s.router ? "Router (many models)" : "Single model");
     }
-    add("Started", s.state === "running" ? s.started_at : null);
+    add("Started", s.state === "running" && s.started_at ? localTime(s.started_at) : null);
     if (s.error && !["not_found", "failed"].includes(s.state)) add("Last error", s.error);
-    if (details.children.length) parts.push(details);
-
-    const buttons = el("p", { class: "ls-actions" });
-    if (["stopped", "failed"].includes(s.state)) {
-      buttons.append(
-        el("button", {
-          type: "button",
-          "data-focus-key": "server-start",
-          text: isExternal() ? "Connect" : "Start llama-server",
-          onclick: startServer,
-        })
-      );
-    }
-    if (s.state === "running" || (s.state === "failed" && isExternal())) {
-      buttons.append(
-        el("button", {
-          type: "button",
-          "data-focus-key": "server-restart",
-          text: isExternal() ? "Reconnect" : "Restart llama-server",
-          onclick: restartServer,
-        })
-      );
-    }
-    if (buttons.children.length) parts.push(buttons);
-    replace($("ls-server"), parts);
-  }
-
-  function guidance(s) {
-    const p = (...children) => el("p", {}, ...children);
-    switch (s.state) {
-      case "not_started":
-        return [p("The plugin has not finished starting up yet.")];
-      case "not_found":
-        return [
-          p(s.error || "llama-server was not found."),
-          p(
-            "Install llama.cpp, which provides llama-server: on macOS run ",
-            code("brew install llama.cpp"),
-            ", then restart Datasette. Or set the ",
-            code("path"),
-            " option in the datasette-llama-server plugin configuration to the location of an existing llama-server binary."
-          ),
-        ];
-      case "stopped":
-        return [
-          p(
-            isExternal()
-              ? "Not connected to the external llama-server."
-              : "llama-server is not running. It starts automatically the first time a prompt is sent to one of its models."
-          ),
-        ];
-      case "starting":
-        return [p("Starting llama-server. This usually takes a few seconds.")];
-      case "stopping":
-        return [p("Stopping llama-server...")];
-      case "failed":
-        return [
-          p(s.error || "llama-server failed."),
-          p("Check the server log below for details, fix the problem, then start it again."),
-        ];
-      case "running":
-        return [];
-      default:
-        return s.error ? [p(s.error)] : [];
-    }
+    replace(list, items);
+    $("ls-details").hidden = !items.length;
   }
 
   function renderLog() {
@@ -403,17 +461,36 @@
   function renderDisk() {
     const disk = status.disk || {};
     const box = $("ls-disk");
-    if (disk.free === null || disk.free === undefined) {
-      box.textContent = disk.error ? "Could not measure free disk space: " + disk.error : "";
+    if (typeof disk.free !== "number" || typeof disk.total !== "number" || !disk.total) {
+      replace(
+        box,
+        disk.error ? el("p", { class: "ls-muted", text: "Could not measure free disk space: " + disk.error }) : null
+      );
       return;
     }
+    const used = Math.max(0, disk.total - disk.free);
+    const pct = Math.min(100, (used / disk.total) * 100);
     replace(
       box,
-      el("strong", { text: formatBytes(disk.free) + " free" }),
-      " of " + formatBytes(disk.total) + " on the volume holding the Hugging Face cache ",
-      code(disk.cache_dir),
-      disk.cache_exists ? "" : " (not created yet)",
-      isExternal() ? ". This is measured on the Datasette machine, which may not be where the external server keeps its models." : "."
+      el(
+        "div",
+        { class: "ls-disk-head" },
+        el("span", { class: "ls-disk-label", text: "Disk space" }),
+        el("span", {}, el("strong", { text: formatBytes(disk.free) + " free" }), " of " + formatBytes(disk.total))
+      ),
+      el(
+        "div",
+        { class: "ls-meter" + (pct > 90 ? " ls-meter-full" : ""), "aria-hidden": "true" },
+        el("div", { class: "ls-meter-used", style: "width: " + pct.toFixed(1) + "%" })
+      ),
+      el(
+        "p",
+        { class: "ls-disk-path" },
+        "Hugging Face cache: ",
+        code(disk.cache_dir),
+        disk.cache_exists ? "" : " (not created yet)",
+        isExternal() ? ". Measured on the Datasette machine, which may not be where the external server keeps its models." : ""
+      )
     );
   }
 
@@ -426,7 +503,7 @@
         el(
           "p",
           {},
-          "This llama-server was started with a single model rather than in router mode, so models cannot be installed, loaded, unloaded or deleted from this page. You can still enable its model for Datasette Agent. To manage models here, run llama-server without a model argument."
+          "This llama-server was started with a single model rather than in router mode, so models cannot be installed, loaded, unloaded or deleted here. You can still make its model available to Datasette Agent. To manage models here, run llama-server without a model argument."
         )
       );
     } else {
@@ -434,36 +511,22 @@
       router.replaceChildren();
     }
 
-    const note = $("ls-agent-note");
     const enabled = status.enabled_models || [];
     const agent = status.agent || {};
-    const parts = [];
-    if (enabled.length) {
-      const picker = agent.installed && agent.url
-        ? el("a", { href: agent.url, text: "Datasette Agent" })
-        : "Datasette Agent";
-      parts.push(
-        el(
-          "p",
-          {},
-          "Enabled models appear in ",
-          picker,
-          "'s model picker, with ids starting ",
-          code("llama-server/"),
-          "."
-        )
-      );
-    } else {
-      parts.push(el("p", {}, "Enable a model to make it available to Datasette Agent and other LLM tools."));
-    }
-    parts.push(
+    const agentName = agent.installed && agent.url
+      ? el("a", { href: agent.url, text: "Datasette Agent" })
+      : "Datasette Agent";
+    replace(
+      $("ls-agent-note"),
       el(
         "p",
-        { class: "ls-muted" },
-        "The first prompt after a restart takes longer, because llama-server and the model have to start."
+        {},
+        enabled.length
+          ? ["Models switched on below appear in ", agentName, "'s model picker."]
+          : ["Switch a model on to make it available to ", agentName, "."],
+        " The first prompt after a restart takes longer, because llama-server and the model have to start."
       )
     );
-    replace(note, parts);
   }
 
   function renderInstallAvailability() {
@@ -473,82 +536,86 @@
     if (isPlainServer()) {
       message = "Installing models needs llama-server in router mode.";
     } else if (status.state === "not_found") {
-      message = "Install llama-server first (see above).";
+      message = "Install llama-server first (see the Server section above).";
     }
     unavailable.hidden = !message;
     unavailable.textContent = message || "";
     body.hidden = Boolean(message);
   }
 
-  function statusCell(model) {
-    const cell = el("td", {});
-    if (model.missing) {
-      cell.append(
-        badge("missing", "bad"),
-        el("span", {
-          class: "ls-sub",
-          text: "Enabled, but llama-server does not list it. Its files may have been deleted.",
-        })
-      );
-      return cell;
-    }
-    if (model.status === null || model.status === undefined) {
-      cell.append(el("span", { class: "ls-muted", text: "unknown until llama-server is running" }));
-      return cell;
-    }
-    const progress = model.progress;
+  // Model cards
+
+  function modelStatus(model) {
+    // Returns [label, tone] for the meta line
+    if (model.missing) return ["Missing", "bad"];
+    if (model.status === null || model.status === undefined) return ["Status unknown", null];
+    if (model.failed && model.status !== "loading") return ["Failed to load", "bad"];
+    return (
+      {
+        downloading: ["Downloading", "warn"],
+        incomplete: ["Download paused", "warn"],
+        loading: ["Loading", "warn"],
+        loaded: ["Loaded", "good"],
+        unloaded: ["Not loaded", null],
+        sleeping: ["Sleeping", null],
+      }[model.status] || [model.status, null]
+    );
+  }
+
+  function modelName(modelId, headingId, link) {
+    const [repo, quant] = splitId(modelId);
+    const repoNode = link
+      ? el("a", { href: HF + "/" + hfRepoPath(repo), target: "_blank", rel: "noopener noreferrer" }, breakable(repo))
+      : el("span", {}, breakable(repo));
+    return el(
+      "div",
+      { class: "ls-card-head" },
+      el("h3", { class: "ls-model-name", id: headingId }, repoNode),
+      quant ? el("span", { class: "ls-quant", text: quant, title: "Quantization" }) : null
+    );
+  }
+
+  function progressBlock(model) {
     if (model.status === "downloading") {
-      const done = progress ? progress.done : 0;
-      const total = progress ? progress.total : 0;
+      const done = model.progress ? model.progress.done : 0;
+      const total = model.progress ? model.progress.total : 0;
       const pct = total ? Math.floor((done / total) * 100) : null;
-      const label = "Downloading " + model.id;
-      cell.append(
-        el("span", { text: "Downloading" }),
+      return el(
+        "div",
+        { class: "ls-progress-block" },
         total
-          ? el("progress", { max: total, value: done, "aria-label": label })
-          : el("progress", { "aria-label": label }),
-        el("span", {
-          class: "ls-sub",
-          text: total
-            ? formatBytes(done) + " of " + formatBytes(total) + " (" + pct + "%)"
-            : "starting download",
-        })
-      );
-    } else if (model.status === "incomplete") {
-      cell.append(badge("paused", "warn"));
-      if (progress && progress.total) {
-        cell.append(
-          el("span", {
-            class: "ls-sub",
-            text: formatBytes(progress.done) + " of " + formatBytes(progress.total),
-          })
-        );
-      } else {
-        cell.append(el("span", { class: "ls-sub", text: "Download incomplete" }));
-      }
-    } else if (model.status === "loading") {
-      cell.append(el("span", { class: "ls-loading", text: "Loading" }));
-    } else if (model.status === "loaded") {
-      cell.append(badge("loaded", "good"));
-    } else if (model.status === "unloaded") {
-      cell.append(el("span", { text: "Not loaded" }));
-    } else {
-      cell.append(el("span", { text: model.status }));
-    }
-    if (model.failed) {
-      cell.append(
-        el("span", {
-          class: "ls-sub",
-          text:
-            "Failed to load" +
-            (model.exit_code !== null && model.exit_code !== undefined
-              ? " (exit code " + model.exit_code + ")"
-              : "") +
-            ". See the server log.",
+          ? el("progress", { max: total, value: done, "aria-label": "Downloading " + model.id })
+          : el("progress", { "aria-label": "Downloading " + model.id }),
+        el("p", {
+          class: "ls-progress-text",
+          text: total ? formatBytes(done) + " of " + formatBytes(total) + " · " + pct + "%" : "Starting download",
         })
       );
     }
-    return cell;
+    if (model.status === "incomplete" && model.progress && model.progress.total) {
+      return el(
+        "div",
+        { class: "ls-progress-block" },
+        el("progress", {
+          max: model.progress.total,
+          value: model.progress.done,
+          "aria-label": "Paused download of " + model.id,
+        }),
+        el("p", {
+          class: "ls-progress-text",
+          text: formatBytes(model.progress.done) + " of " + formatBytes(model.progress.total) + " downloaded",
+        })
+      );
+    }
+    if (model.status === "loading") {
+      return el(
+        "div",
+        { class: "ls-progress-block" },
+        el("progress", { "aria-label": "Loading " + model.id }),
+        el("p", { class: "ls-progress-text", text: "Loading the model into memory" })
+      );
+    }
+    return null;
   }
 
   function toolBadge(model) {
@@ -578,38 +645,33 @@
   }
 
   function modelButtons(model) {
-    const buttons = [];
-    const button = (label, key, onclick, extra) =>
-      el("button", {
-        type: "button",
-        text: label,
+    if (model.missing || status.state !== "running" || isPlainServer()) return [];
+    const make = (label, key, onclick, variant) =>
+      button(label, {
+        variant,
         "data-focus-key": key + ":" + model.id,
         "aria-label": label + " " + model.id,
         onclick,
-        ...(extra || {}),
       });
-    if (model.missing) {
-      return buttons;
-    }
-    if (status.state !== "running" || isPlainServer()) return buttons;
+    const buttons = [];
     switch (model.status) {
       case "downloading":
         buttons.push(
-          button("Pause", "pause", () =>
+          make("Pause", "pause", () =>
             action("unload", { model: model.id }, "Paused download of " + model.id + ".")
           )
         );
         break;
       case "incomplete":
         buttons.push(
-          button("Resume", "resume", () =>
+          make("Resume", "resume", () =>
             action("install", { model: model.id }, "Resumed download of " + model.id + ".")
           )
         );
         break;
       case "loaded":
         buttons.push(
-          button("Unload", "unload", () =>
+          make("Unload", "unload", () =>
             action("unload", { model: model.id }, "Unloaded " + model.id + ".")
           )
         );
@@ -617,7 +679,7 @@
       case "unloaded":
       case "sleeping":
         buttons.push(
-          button("Load", "load", () => {
+          make("Load", "load", () => {
             announce("Loading " + model.id + "...");
             return action("load", { model: model.id }, "Loaded " + model.id + ".");
           })
@@ -625,7 +687,7 @@
         break;
     }
     if (model.status !== "loading" && model.can_remove !== false) {
-      buttons.push(button("Delete", "delete", () => deleteModel(model)));
+      buttons.push(make("Delete", "delete", () => deleteModel(model), "danger"));
     }
     return buttons;
   }
@@ -641,6 +703,94 @@
     action("delete", { model: model.id }, "Deleted " + model.id + ".");
   }
 
+  function enableSwitch(model, headingId) {
+    const hint = model.missing
+      ? "Switch off to remove it from Datasette Agent"
+      : model.enabled && model.usable === false
+        ? "Available once the download finishes"
+        : null;
+    return el(
+      "label",
+      { class: "ls-switch" },
+      el("input", {
+        type: "checkbox",
+        role: "switch",
+        checked: Boolean(model.enabled),
+        "aria-describedby": headingId,
+        "data-focus-key": "enable:" + model.id,
+        onchange: (event) => {
+          const on = event.target.checked;
+          action(
+            on ? "enable" : "disable",
+            { model: model.id },
+            (on ? "Made " + model.id + " available to Datasette Agent." : "Removed " + model.id + " from Datasette Agent.")
+          );
+        },
+      }),
+      el(
+        "span",
+        {},
+        "Available to Datasette Agent",
+        hint ? el("span", { class: "ls-switch-hint", text: hint }) : null
+      )
+    );
+  }
+
+  function modelCard(model, index) {
+    const headingId = "ls-model-" + index;
+    const [label, tone] = modelStatus(model);
+    const meta = [el("span", { class: "ls-status" + (tone ? " ls-status-" + tone : ""), text: label })];
+    if (model.status !== "downloading" && formatBytes(model.size)) meta.push(el("span", { text: formatBytes(model.size) }));
+    if (model.context_length) {
+      meta.push(el("span", { text: Number(model.context_length).toLocaleString() + " context" }));
+    }
+    const badges = [];
+    if (!model.missing) {
+      const tb = toolBadge(model);
+      if (tb) badges.push(tb);
+    }
+    if (model.vision) badges.push(badge("vision"));
+
+    let note = null;
+    if (model.missing) {
+      note = el("p", {
+        class: "ls-card-note",
+        text: "llama-server does not list this model. Its files may have been deleted outside this page.",
+      });
+    } else if (model.failed && model.status !== "loading") {
+      note = el("p", {
+        class: "ls-card-note ls-status-bad",
+        text:
+          "The last load failed" +
+          (model.exit_code !== null && model.exit_code !== undefined ? " (exit code " + model.exit_code + ")" : "") +
+          ". The server log has details.",
+      });
+    }
+
+    const actions = modelButtons(model);
+    return el(
+      "article",
+      {
+        class:
+          "ls-card" + (model.enabled ? " ls-card-enabled" : "") + (model.missing ? " ls-card-missing" : ""),
+        "aria-labelledby": headingId,
+        "data-model-id": model.id,
+      },
+      modelName(model.id, headingId, false),
+      el("p", { class: "ls-meta" }, meta),
+      el("div", { class: "ls-badges" }, badges),
+      progressBlock(model),
+      note,
+      el("p", { class: "ls-llm-id", text: "llama-server/" + model.id }),
+      el(
+        "div",
+        { class: "ls-card-foot" },
+        enableSwitch(model, headingId),
+        actions.length ? el("div", { class: "ls-actions" }, actions) : null
+      )
+    );
+  }
+
   function renderModels() {
     const container = $("ls-models");
     const running = status.state === "running";
@@ -649,17 +799,14 @@
     const listed = new Set(rows.map((m) => m.id));
     for (const id of enabled) {
       if (listed.has(id)) continue;
-      if (running && status.models_loaded) {
-        rows.push({ id, enabled: true, missing: true });
-      } else {
-        rows.push({ id, enabled: true, status: null });
-      }
+      if (running && status.models_loaded) rows.push({ id, enabled: true, missing: true });
+      else rows.push({ id, enabled: true, status: null });
     }
     const intro = [];
-    if (!running) {
+    if (!running && status.state !== "not_found") {
       intro.push(
         el("p", {
-          class: "ls-muted",
+          class: "ls-empty",
           text:
             status.state === "starting"
               ? "The model list appears once llama-server is running."
@@ -668,88 +815,12 @@
       );
     }
     if (status.models_error) {
-      intro.push(el("p", { class: "ls-error", text: "Could not list models: " + status.models_error }));
+      intro.push(el("p", { class: "ls-callout ls-callout-bad", text: "Could not list models: " + status.models_error }));
     }
-    if (!rows.length) {
-      if (running) intro.push(el("p", { text: "No models installed yet. Install one below." }));
-      replace(container, intro);
-      return;
+    if (!rows.length && running) {
+      intro.push(el("p", { class: "ls-empty", text: "No models installed yet. Search Hugging Face below to install one." }));
     }
-
-    const tbody = el("tbody");
-    for (const model of rows) {
-      const nameCell = el(
-        "td",
-        {},
-        el("span", { class: "ls-model-id", text: model.id }),
-        el("span", { class: "ls-sub", text: "llama-server/" + model.id })
-      );
-      const badges = [];
-      if (!model.missing) {
-        const tb = toolBadge(model);
-        if (tb) badges.push(tb);
-      }
-      if (model.vision) badges.push(badge("vision"));
-      if (badges.length) nameCell.append(el("div", {}, ...badges));
-
-      const checkboxId = "ls-enable-" + btoa(unescape(encodeURIComponent(model.id))).replace(/[^A-Za-z0-9]/g, "");
-      const checkbox = el("input", {
-        type: "checkbox",
-        id: checkboxId,
-        checked: Boolean(model.enabled),
-        "data-focus-key": "enable:" + model.id,
-        onchange: (event) => {
-          const on = event.target.checked;
-          action(
-            on ? "enable" : "disable",
-            { model: model.id },
-            (on ? "Enabled " : "Disabled ") + model.id + (on ? " for Datasette Agent." : ".")
-          );
-        },
-      });
-      const enableCell = el(
-        "td",
-        {},
-        checkbox,
-        " ",
-        el("label", { for: checkboxId, text: model.enabled ? "Enabled" : "Enable" })
-      );
-      if (model.enabled && model.usable === false) {
-        enableCell.append(el("span", { class: "ls-sub", text: "Available once the download finishes" }));
-      }
-
-      tbody.append(
-        el(
-          "tr",
-          {},
-          nameCell,
-          statusCell(model),
-          el("td", { text: formatBytes(model.size) || "" }),
-          el("td", {
-            text: model.context_length ? Number(model.context_length).toLocaleString() : "",
-          }),
-          enableCell,
-          el("td", { class: "ls-actions" }, ...modelButtons(model))
-        )
-      );
-    }
-    const table = el(
-      "table",
-      { class: "ls-models" },
-      el(
-        "thead",
-        {},
-        el(
-          "tr",
-          {},
-          ["Model", "Status", "Size on disk", "Context", "Datasette Agent", "Actions"].map((h) =>
-            el("th", { scope: "col", text: h })
-          )
-        )
-      ),
-      tbody
-    );
-    replace(container, intro, el("div", { class: "ls-table-wrap" }, table));
+    replace(container, intro, rows.map(modelCard));
   }
 
   // Hugging Face search
@@ -759,12 +830,22 @@
     return typeof template === "string" && template.includes("tools");
   }
 
+  function installedRepos() {
+    return (status && status.models ? status.models : []).map((m) => repoOf(m.id).toLowerCase()).sort();
+  }
+
+  function setResults(...children) {
+    const box = $("ls-search-results");
+    replace(box, ...children);
+    box.hidden = box.childElementCount === 0;
+  }
+
   async function search(query) {
     const statusLine = $("ls-search-status");
     statusLine.textContent = "Searching Hugging Face...";
     searchResults = null;
     closeQuantPicker();
-    replace($("ls-search-results"));
+    setResults();
     const params = new URLSearchParams({
       search: query,
       filter: "gguf",
@@ -789,51 +870,62 @@
   }
 
   function renderSearchResults() {
+    searchInstalledKey = installedRepos().join("\n");
+    const installed = new Set(installedRepos());
     const showAll = $("ls-show-all").checked;
     const withTools = searchResults.filter(supportsTools);
     const shown = showAll ? searchResults : withTools;
     const hidden = searchResults.length - withTools.length;
     let summary = shown.length + " model" + (shown.length === 1 ? "" : "s");
-    if (!showAll && hidden) {
-      summary += ", " + hidden + " hidden without tool calling support";
-    }
+    if (!showAll && hidden) summary += ", " + hidden + " hidden without tool calling support";
     $("ls-search-status").textContent = searchResults.length ? summary + "." : "No GGUF models found.";
-    const installed = new Set((status && status.models ? status.models : []).map((m) => repoOf(m.id).toLowerCase()));
-    const list = el("ul", { class: "ls-results" });
-    for (const result of shown) {
+
+    const cards = shown.map((result, index) => {
       const gguf = result.gguf || {};
-      const facts = [];
-      if (typeof gguf.total === "number") facts.push(formatCount(gguf.total) + " parameters");
-      if (typeof gguf.architecture === "string") facts.push(gguf.architecture);
-      if (typeof gguf.context_length === "number") facts.push(Number(gguf.context_length).toLocaleString() + " context");
-      if (typeof result.downloads === "number") facts.push(formatCount(result.downloads) + " downloads");
-      if (typeof result.likes === "number") facts.push(formatCount(result.likes) + " likes");
-      if (typeof result.pipeline_tag === "string") facts.push(result.pipeline_tag);
+      const headingId = "ls-result-" + index;
+      const stats = [];
+      if (typeof gguf.total === "number") stats.push(formatCount(gguf.total) + " parameters");
+      if (typeof gguf.context_length === "number") stats.push(Number(gguf.context_length).toLocaleString() + " context");
+      if (typeof result.downloads === "number") stats.push(formatCount(result.downloads) + " downloads");
+      if (typeof result.likes === "number") stats.push(formatCount(result.likes) + " likes");
       const badges = [];
-      if (supportsTools(result)) badges.push(badge("tool calling", "good"));
-      else badges.push(badge("no tool calling support", "warn"));
-      if (result.gated) badges.push(badge("gated: needs HF_TOKEN in Datasette's environment", "warn"));
+      badges.push(supportsTools(result) ? badge("tool calling", "good") : badge("no tool calling support", "warn"));
+      if (typeof result.pipeline_tag === "string" && result.pipeline_tag.includes("image")) badges.push(badge("vision"));
       if (installed.has(result.id.toLowerCase())) badges.push(badge("installed"));
-      const selected = quantChoice && quantChoice.repo === result.id;
-      list.append(
-        el(
-          "li",
-          { class: selected ? "ls-selected" : null },
-          el("a", { href: HF + "/" + hfRepoPath(result.id), class: "ls-model-id", text: result.id, target: "_blank", rel: "noopener noreferrer" }),
-          " ",
-          el("button", {
-            type: "button",
-            text: "Choose quantization",
-            "aria-label": "Choose quantization for " + result.id,
-            "data-focus-key": "choose:" + result.id,
-            onclick: () => openQuantPicker(result.id, Boolean(result.gated)),
-          }),
-          el("div", {}, ...badges),
-          facts.length ? el("span", { class: "ls-sub", text: facts.join(" · ") }) : null
-        )
+      const open = quantChoice && quantChoice.repo === result.id;
+      const card = el(
+        "article",
+        { class: "ls-card", "aria-labelledby": headingId },
+        modelName(result.id, headingId, true),
+        stats.length ? el("p", { class: "ls-meta" }, stats.map((s) => el("span", { text: s }))) : null,
+        el("div", { class: "ls-badges" }, badges),
+        result.gated
+          ? el("p", {
+              class: "ls-callout ls-callout-warn",
+              text: "Gated repository: accept its terms on Hugging Face and set HF_TOKEN in the environment Datasette runs in, or the download will fail.",
+            })
+          : null,
+        open
+          ? null
+          : el(
+              "div",
+              { class: "ls-card-foot" },
+              el(
+                "div",
+                { class: "ls-actions" },
+                button("Choose quantization", {
+                  "aria-label": "Choose quantization for " + result.id,
+                  "aria-expanded": "false",
+                  "data-focus-key": "choose:" + result.id,
+                  onclick: () => openQuantPicker(result.id),
+                })
+              )
+            )
       );
-    }
-    replace($("ls-search-results"), list);
+      if (open) card.append(picker);
+      return card;
+    });
+    setResults(cards);
   }
 
   // Group a repository's .gguf files into quantizations
@@ -852,9 +944,7 @@
       }
       const stem = name.replace(/\.gguf$/i, "").replace(SHARD_RE, "");
       let match = stem.match(QUANT_RE);
-      if (!match && parts.length > 1) {
-        match = parts[parts.length - 2].match(QUANT_RE);
-      }
+      if (!match && parts.length > 1) match = parts[parts.length - 2].match(QUANT_RE);
       const quant = (match ? match[1] : stem).toUpperCase();
       if (!quants.has(quant)) quants.set(quant, { quant, size: 0, files: 0 });
       const entry = quants.get(quant);
@@ -862,25 +952,19 @@
       entry.files += 1;
     }
     mmproj.sort((a, b) => a.path.localeCompare(b.path));
-    return {
-      quants: [...quants.values()].sort((a, b) => a.size - b.size),
-      mmproj,
-    };
+    return { quants: [...quants.values()].sort((a, b) => a.size - b.size), mmproj };
   }
 
   function closeQuantPicker() {
     quantChoice = null;
-    const picker = $("ls-quant-picker");
-    picker.hidden = true;
+    picker.remove();
     picker.replaceChildren();
   }
 
-  async function openQuantPicker(repo, gated) {
-    const picker = $("ls-quant-picker");
-    quantChoice = { repo, gated, quants: [], mmproj: [], selected: null };
-    picker.hidden = false;
-    replace(picker, el("p", { "aria-live": "polite", text: "Listing files in " + repo + "..." }));
-    if (searchResults) renderSearchResults();
+  async function openQuantPicker(repo) {
+    quantChoice = { repo, quants: [], mmproj: [], selected: null };
+    replace(picker, el("p", { class: "ls-muted", "aria-live": "polite", text: "Listing files in " + repo + "..." }));
+    renderSearchResults();
     picker.scrollIntoView({ block: "nearest" });
     let files;
     try {
@@ -889,7 +973,12 @@
       files = await response.json();
       if (!Array.isArray(files)) throw new Error("unexpected response");
     } catch (ex) {
-      replace(picker, el("p", { class: "ls-error", text: "Could not list files for " + repo + ": " + ex.message }));
+      if (!quantChoice || quantChoice.repo !== repo) return;
+      replace(
+        picker,
+        el("p", { class: "ls-callout ls-callout-bad", text: "Could not list files for " + repo + ": " + ex.message }),
+        el("div", { class: "ls-actions" }, button("Close", { onclick: cancelPicker }))
+      );
       return;
     }
     if (!quantChoice || quantChoice.repo !== repo) return;
@@ -897,7 +986,11 @@
     quantChoice.quants = grouped.quants;
     quantChoice.mmproj = grouped.mmproj;
     if (!grouped.quants.length) {
-      replace(picker, el("p", { text: "No GGUF model files found in " + repo + "." }));
+      replace(
+        picker,
+        el("p", { text: "No GGUF model files found in " + repo + "." }),
+        el("div", { class: "ls-actions" }, button("Close", { onclick: cancelPicker }))
+      );
       return;
     }
     const preferred = grouped.quants.find((q) => q.quant === DEFAULT_QUANT) || grouped.quants[0];
@@ -905,73 +998,75 @@
 
     const installedIds = new Set((status && status.models ? status.models : []).map((m) => m.id.toUpperCase()));
     const list = el("div", { class: "ls-quant-list" });
-    grouped.quants.forEach((q, i) => {
-      const id = "ls-quant-" + i;
+    for (const q of grouped.quants) {
       const extra = [];
       if (q.files > 1) extra.push(q.files + " files");
-      if (q.quant === DEFAULT_QUANT) extra.push("llama-server's default");
+      if (q.quant === DEFAULT_QUANT) extra.push("default");
       if (installedIds.has((repo + ":" + q.quant).toUpperCase())) extra.push("installed");
       list.append(
         el(
           "label",
-          { for: id },
+          { class: "ls-quant-option" },
           el("input", {
             type: "radio",
             name: "ls-quant",
-            id,
             value: q.quant,
             checked: q.quant === preferred.quant,
+            "data-focus-key": "quant:" + q.quant,
             onchange: () => {
               quantChoice.selected = q.quant;
               updateQuantWarning();
             },
           }),
-          " ",
-          el("code", { text: q.quant }),
-          " ",
-          formatBytes(q.size),
-          extra.length ? el("span", { class: "ls-muted", text: " (" + extra.join(", ") + ")" }) : null
+          el(
+            "span",
+            {},
+            el("code", { text: q.quant }),
+            extra.length ? el("span", { class: "ls-quant-extra", text: extra.join(", ") }) : null
+          ),
+          el("span", { class: "ls-quant-size", text: formatBytes(q.size) })
         )
       );
-    });
+    }
 
-    const children = [
-      el("h3", {}, "Install ", el("span", { class: "ls-model-id", text: repo })),
+    replace(
+      picker,
       el("fieldset", {}, el("legend", { text: "Quantization" }), list),
-    ];
-    if (grouped.mmproj.length) {
-      children.push(
-        el("p", {
-          class: "ls-muted",
-          text:
-            "This model can read images. llama-server also downloads its vision projector (" +
-            grouped.mmproj[0].path + ", " + formatBytes(grouped.mmproj[0].size) + "), included in the total below.",
-        })
-      );
-    }
-    if (gated) {
-      children.push(
-        el("p", {
-          class: "ls-warning",
-          text: "This repository is gated: accept its terms on Hugging Face and set HF_TOKEN in the environment Datasette runs in, or the download will fail.",
-        })
-      );
-    }
-    children.push(
-      el("p", { id: "ls-quant-total" }),
-      el("p", { id: "ls-quant-warning", class: "ls-warning", role: "alert" }),
+      grouped.mmproj.length
+        ? el("p", {
+            class: "ls-hint",
+            text:
+              "This model can read images, so llama-server also downloads its vision projector (" +
+              grouped.mmproj[0].path + ", " + formatBytes(grouped.mmproj[0].size) + "). It is included in the size below.",
+          })
+        : null,
+      el("p", { class: "ls-picker-total", id: "ls-quant-total" }),
+      el("p", { class: "ls-callout ls-callout-warn", id: "ls-quant-warning", role: "alert", hidden: true }),
       el(
-        "p",
-        { class: "ls-actions" },
-        el("button", { type: "button", id: "ls-quant-install", text: "Install", onclick: installChosen }),
-        el("button", { type: "button", text: "Cancel", onclick: () => { closeQuantPicker(); if (searchResults) renderSearchResults(); } })
+        "div",
+        { class: "ls-card-foot" },
+        el(
+          "div",
+          { class: "ls-actions" },
+          button("Cancel", { onclick: cancelPicker }),
+          button("Install", { variant: "primary", id: "ls-quant-install", onclick: installChosen })
+        )
       )
     );
-    replace(picker, children);
     updateQuantWarning();
     const checked = picker.querySelector('input[type="radio"]:checked');
     if (checked) checked.focus({ preventScroll: true });
     picker.scrollIntoView({ block: "nearest" });
+  }
+
+  function cancelPicker() {
+    const repo = quantChoice && quantChoice.repo;
+    closeQuantPicker();
+    if (searchResults) renderSearchResults();
+    if (repo) {
+      const again = root.querySelector('[data-focus-key="' + CSS.escape("choose:" + repo) + '"]');
+      if (again) again.focus();
+    }
   }
 
   function chosenDownload() {
@@ -993,14 +1088,18 @@
     if (!totalLine || !warning) return;
     const chosen = chosenDownload();
     if (!chosen) return;
-    totalLine.textContent =
-      "Download: " + formatBytes(chosen.total) + " as " + quantChoice.repo + ":" + chosen.quant.quant;
+    replace(
+      totalLine,
+      "Download size: " + formatBytes(chosen.total) + " for ",
+      el("code", {}, breakable(quantChoice.repo + ":" + chosen.quant.quant))
+    );
     const free = tooBig(chosen.total);
     warning.textContent =
       free === null
         ? ""
         : "Not enough disk space: this download needs " + formatBytes(chosen.total) +
           " but only " + formatBytes(free) + " is free on the volume holding the Hugging Face cache.";
+    warning.hidden = free === null;
   }
 
   function installChosen() {
