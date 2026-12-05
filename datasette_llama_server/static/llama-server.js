@@ -270,6 +270,7 @@
     refreshing = (async () => {
       try {
         status = await api("status");
+        recordDownloads();
         render();
         maybeAutoStart();
         syncMonitorPolling();
@@ -1129,6 +1130,50 @@
     return total ? { done, total } : null;
   }
 
+  // Recent progress readings for each downloading model, newest last
+  const downloadReadings = new Map();
+  const DOWNLOAD_WINDOW_MS = 60000;
+
+  function recordDownloads() {
+    const now = Date.now();
+    const downloading = new Set();
+    for (const model of (status && status.models) || []) {
+      if (model.status !== "downloading") continue;
+      const progress = downloadProgress(model);
+      if (!progress) continue;
+      downloading.add(model.id);
+      const readings = downloadReadings.get(model.id) || [];
+      const last = readings[readings.length - 1];
+      // A resumed or restarted download can report less than before
+      if (last && progress.done < last.done) readings.length = 0;
+      readings.push({ t: now, done: progress.done });
+      while (readings.length > 2 && now - readings[0].t > DOWNLOAD_WINDOW_MS) readings.shift();
+      downloadReadings.set(model.id, readings);
+    }
+    for (const id of [...downloadReadings.keys()]) {
+      if (!downloading.has(id)) downloadReadings.delete(id);
+    }
+  }
+
+  // Bytes per second over the last minute, or null until there are a few
+  // seconds of readings or while nothing is arriving
+  function downloadSpeed(model) {
+    const readings = downloadReadings.get(model.id);
+    if (!readings || readings.length < 2) return null;
+    const first = readings[0];
+    const last = readings[readings.length - 1];
+    const seconds = (last.t - first.t) / 1000;
+    if (seconds < 5 || last.done <= first.done) return null;
+    return (last.done - first.done) / seconds;
+  }
+
+  function downloadEstimate(model, progress) {
+    const speed = downloadSpeed(model);
+    if (!speed || !progress || !progress.total) return null;
+    const secondsLeft = Math.max(0, progress.total - progress.done) / speed;
+    return formatBytes(speed) + "/s · about " + formatDuration(secondsLeft) + " left";
+  }
+
   function progressBlock(model) {
     const progress = downloadProgress(model);
     const soFar = model.download ? model.download.partial_bytes : 0;
@@ -1145,7 +1190,9 @@
         el("p", {
           class: "ls-progress-text",
           text: total
-            ? formatBytes(done) + " of " + formatBytes(total) + " · " + pct + "%"
+            ? [formatBytes(done) + " of " + formatBytes(total), pct + "%", downloadEstimate(model, progress)]
+                .filter(Boolean)
+                .join(" · ")
             : soFar
               ? formatBytes(soFar) + " downloaded so far"
               : "Starting download",
