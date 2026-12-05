@@ -15,6 +15,7 @@ Install this plugin in the same environment as Datasette:
 ```bash
 datasette install datasette-llama-server
 ```
+The plugin runs on macOS and Linux. Windows is not supported.
 
 ### Getting llama-server
 
