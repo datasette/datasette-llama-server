@@ -2,7 +2,11 @@ import asyncio
 import fcntl
 import json
 import os
+import signal
+import subprocess
 import sys
+import time
+import urllib.request
 from pathlib import Path
 
 # Load LLM plugins through this package's real ``llm`` entry point, and only
@@ -179,10 +183,14 @@ async def datasette_factory():
 
     ``await datasette_factory(plugin_config, start=True, **datasette_kwargs)``
     creates ``Datasette(memory=True, ...)`` with ``plugin_config`` as the
-    ``datasette-llama-server`` plugin config. With ``start=True`` it runs
-    ``start_background_tasks()`` and waits until the manager leaves the
-    ``stopped``/``starting`` states. The manager is ``datasette._llama_server``.
-    Teardown calls ``invoke_shutdown()``, which stops the server.
+    ``datasette-llama-server`` plugin config and runs
+    ``start_background_tasks()``. With ``start=True`` it then calls
+    ``manager.start()`` explicitly (unless the binary was not found) and
+    waits for ``running`` or ``failed``. With ``start=False`` the instance
+    is lazy: llama-server is not started until the first prompt (or the
+    ``autostart`` background task). The manager is
+    ``datasette._llama_server``. Teardown calls ``invoke_shutdown()``,
+    which stops the server.
     """
     instances = []
 
@@ -193,13 +201,12 @@ async def datasette_factory():
         kwargs.setdefault("memory", True)
         datasette = Datasette(config=config, **kwargs)
         instances.append(datasette)
+        await datasette.start_background_tasks()
         if start:
-            await datasette.start_background_tasks()
             manager = datasette._llama_server
-            if manager.autostart and manager.binary_path:
+            if manager.state != "not_found":
+                await manager.start()
                 await wait_for_state(manager, {"running", "failed"})
-        else:
-            await datasette.invoke_startup()
         return datasette
 
     yield make
@@ -234,3 +241,88 @@ def pid_alive(pid) -> bool:
     )
     stat = result.stdout.strip()
     return bool(stat) and not stat.startswith("Z")
+
+
+class ExternalServer:
+    """A fake llama-server run as an independent process, as if the user
+    had started it themselves. ``fake`` is its ``FakeLlamaServer`` (state,
+    requests, chat_requests), ``base_url`` is ``http://127.0.0.1:<port>``,
+    ``api_key`` the key it requires (or None), ``process`` the Popen."""
+
+    def __init__(self, directory, *, api_key=None, single_model=False, port=None):
+        self.fake = FakeLlamaServer(directory)
+        self.fake.update(single_model=single_model)
+        self.api_key = api_key
+        self.port = port or manager_module._free_port()
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self.process = None
+
+    def start(self, timeout=10.0):
+        env = dict(os.environ)
+        env.pop("LLAMA_API_KEY", None)
+        if self.api_key:
+            env["LLAMA_API_KEY"] = self.api_key
+        self.process = subprocess.Popen(
+            [str(self.fake.path), "--host", "127.0.0.1", "--port", str(self.port)],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                with urllib.request.urlopen(self.base_url + "/health", timeout=1) as r:
+                    if r.status == 200:
+                        return self
+            except OSError:
+                time.sleep(0.05)
+        self.stop()
+        raise AssertionError("External fake llama-server did not start")
+
+    def alive(self):
+        return self.process is not None and self.process.poll() is None
+
+    def stop(self):
+        if self.process is None:
+            return
+        try:
+            os.killpg(self.process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        self.process.wait()
+        self.process = None
+
+
+@pytest.fixture
+def external_llama_server(tmp_path):
+    """Factory for fake llama-servers that the plugin should connect to,
+    not launch (``base_url`` mode).
+
+    ``server = external_llama_server(api_key=None, single_model=False,
+    port=None, start=True)`` returns an ``ExternalServer``. Configure
+    models with ``server.fake.set_models(...)``; use ``start=False`` and
+    later ``server.start()`` for a server that appears after Datasette.
+    ``single_model=True`` mimics a plain llama-server started with one
+    model (no ``role`` in ``/props``, no router endpoints). Every server is
+    killed at teardown.
+    """
+    servers = []
+
+    def launch(*, api_key=None, single_model=False, port=None, start=True, models=()):
+        server = ExternalServer(
+            tmp_path / f"external-{len(servers)}",
+            api_key=api_key,
+            single_model=single_model,
+            port=port,
+        )
+        servers.append(server)
+        if models:
+            server.fake.set_models(*models)
+        if start:
+            server.start()
+        return server
+
+    yield launch
+    for server in servers:
+        server.stop()

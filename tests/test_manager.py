@@ -21,6 +21,7 @@ from datasette_llama_server.manager import (
     describe_model,
     discover_binary,
     get_manager,
+    normalize_base_url,
 )
 
 
@@ -87,16 +88,68 @@ async def test_not_found_state():
     status = await manager.start()
     assert status["state"] == "not_found"
     assert status["error"] == "llama-server was not found"
-    assert manager.llm_models() is None
+    await manager.enable_model("a/b:Q4")
+    # Prompts could never work, so nothing is registered
+    assert manager.llm_models() == []
+    with pytest.raises(LlamaServerError) as excinfo:
+        await manager.ensure_started()
+    assert "llama-server is not installed" in excinfo.value.message
 
 
 @pytest.mark.asyncio
-async def test_disabled_state(fake_llama_server):
-    manager = LlamaServerManager(fake_llama_server.config(autostart=False))
-    assert manager.state == "disabled"
-    await manager.start()
-    assert manager.state == "disabled"
+async def test_lazy_by_default(fake_llama_server):
+    manager = LlamaServerManager(fake_llama_server.config())
+    assert manager.autostart is False
+    assert manager.should_run is False
+    status = manager.status()
+    assert status["state"] == "stopped"
+    assert status["error"] is None
+    assert status["autostart"] is False
+    assert status["mode"] == "managed"
     assert fake_llama_server.launches == []
+    # Explicit start works with autostart off
+    try:
+        assert (await manager.start())["state"] == "running"
+    finally:
+        await manager.stop()
+    assert LlamaServerManager(fake_llama_server.config(autostart=True)).should_run
+
+
+@pytest.mark.asyncio
+async def test_ensure_started_concurrent_single_launch(fake_llama_server):
+    fake_llama_server.update(startup_delay=0.3)
+    manager = LlamaServerManager(fake_llama_server.config())
+    try:
+        await asyncio.gather(*[manager.ensure_started() for _ in range(5)])
+        assert manager.state == "running"
+        assert len(fake_llama_server.launches) == 1
+        await manager.ensure_started()
+        assert len(fake_llama_server.launches) == 1
+    finally:
+        await manager.stop()
+
+
+@pytest.mark.asyncio
+async def test_ensure_started_retries_after_failure_and_crash(fake_llama_server):
+    fake_llama_server.update(exit_immediately=2)
+    manager = LlamaServerManager(fake_llama_server.config())
+    try:
+        with pytest.raises(LlamaServerError) as excinfo:
+            await manager.ensure_started()
+        assert excinfo.value.message == (
+            "llama-server could not be started: "
+            "llama-server exited during startup with code 2"
+        )
+        fake_llama_server.update(exit_immediately=None)
+        await manager.ensure_started()
+        assert manager.state == "running"
+        os.kill(manager.pid, signal.SIGKILL)
+        await wait_for_state(manager, {"failed"})
+        await manager.ensure_started()
+        assert manager.state == "running"
+        assert len(fake_llama_server.launches) == 3
+    finally:
+        await manager.stop()
 
 
 @pytest.mark.asyncio
@@ -177,7 +230,7 @@ async def test_failed_start_process_exits(fake_llama_server):
     assert status["error"] == "llama-server exited during startup with code 3"
     assert status["exit_code"] == 3
     assert any("told to exit" in line for line in status["log"])
-    assert manager.llm_models() is None
+    assert manager.current_connection() is None
     with pytest.raises(LlamaServerError):
         await manager.list_models()
     # stop() after a failure keeps the failure visible
@@ -212,7 +265,7 @@ async def test_unexpected_exit_is_failed(fake_llama_server):
     os.kill(manager.pid, signal.SIGKILL)
     await wait_for_state(manager, {"failed"})
     assert "exited unexpectedly" in manager.error
-    assert manager.llm_models() is None
+    assert manager.current_connection() is None
     await manager.stop()
     assert manager.state == "failed"
 
@@ -320,52 +373,77 @@ async def test_enabled_models_persist(tmp_path):
     manager = LlamaServerManager({}, internal_db=datasette.get_internal_database())
     await manager.load_enabled()
     await manager.enable_model("a/b:Q4")
-    await manager.enable_model("c/d:Q8")
+    await manager.enable_model("c/d:Q8", vision=True)
     await manager.enable_model("c/d:Q8")
     await manager.disable_model("a/b:Q4")
     assert manager.enabled_models == {"c/d:Q8"}
     datasette.close()
 
     datasette2 = Datasette(memory=True, internal=str(internal))
-    manager2 = LlamaServerManager({}, internal_db=datasette2.get_internal_database())
+    db2 = datasette2.get_internal_database()
+    manager2 = LlamaServerManager({}, internal_db=db2)
     assert manager2.enabled_models == set()
     assert await manager2.load_enabled() == {"c/d:Q8"}
+    rows = (await db2.execute("select model_id, vision from llama_server_enabled_models")).rows
+    assert [tuple(r) for r in rows] == [("c/d:Q8", 1)]
     datasette2.close()
 
 
 @pytest.mark.asyncio
-async def test_llm_models_record(fake_llama_server):
+async def test_llm_models_record(fake_llama_server, tmp_path):
     fake_llama_server.set_models(
         fake_model("u/text-GGUF:Q4"),
         fake_model("u/vision-GGUF:Q4", vision=True),
         fake_model("u/not-enabled-GGUF:Q4"),
         fake_model("u/partial-GGUF:Q4", status="incomplete"),
     )
-    manager = LlamaServerManager(fake_llama_server.config())
+    datasette = Datasette(memory=True, internal=str(tmp_path / "internal.db"))
+    db = datasette.get_internal_database()
+    manager = LlamaServerManager(fake_llama_server.config(), internal_db=db)
     for model_id in ("u/text-GGUF:Q4", "u/vision-GGUF:Q4", "u/partial-GGUF:Q4", "u/gone-GGUF:Q4"):
         await manager.enable_model(model_id)
-    assert manager.llm_models() is None
+
+    def records():
+        return [(m.llm_model_id, m.router_model_id, m.vision) for m in manager.llm_models()]
+
+    # Registered from the enabled list while stopped; vision unknown yet
+    assert manager.state == "stopped"
+    assert records() == [
+        ("llama-server/u/text-GGUF:Q4", "u/text-GGUF:Q4", False),
+        ("llama-server/u/vision-GGUF:Q4", "u/vision-GGUF:Q4", False),
+        ("llama-server/u/partial-GGUF:Q4", "u/partial-GGUF:Q4", False),
+        ("llama-server/u/gone-GGUF:Q4", "u/gone-GGUF:Q4", False),
+    ]
     await manager.start()
     try:
-        info = manager.llm_models()
-        assert info.api_base == f"http://127.0.0.1:{manager.port}/v1"
-        assert info.api_key == manager._api_key
-        assert [(m.llm_model_id, m.router_model_id, m.vision) for m in info.models] == [
+        connection = manager.current_connection()
+        assert connection.api_base == f"http://127.0.0.1:{manager.port}/v1"
+        assert connection.api_key == manager._api_key
+        # The snapshot fixed the vision flag and hides incomplete models
+        assert sorted(records()) == [
+            ("llama-server/u/gone-GGUF:Q4", "u/gone-GGUF:Q4", False),
             ("llama-server/u/text-GGUF:Q4", "u/text-GGUF:Q4", False),
             ("llama-server/u/vision-GGUF:Q4", "u/vision-GGUF:Q4", True),
         ]
     finally:
         await manager.stop()
-    assert manager.llm_models() is None
+    # The corrected vision flag was persisted
+    manager2 = LlamaServerManager(fake_llama_server.config(), internal_db=db)
+    await manager2.load_enabled()
+    assert ("llama-server/u/vision-GGUF:Q4", "u/vision-GGUF:Q4", True) in [
+        (m.llm_model_id, m.router_model_id, m.vision) for m in manager2.llm_models()
+    ]
+    datasette.close()
 
 
 @pytest.mark.asyncio
-async def test_datasette_lifecycle(datasette_factory, fake_llama_server, tmp_path):
+async def test_autostart_true_starts_from_background_task(datasette_factory, fake_llama_server):
     fake_llama_server.set_models("u/a-GGUF:Q4")
-    datasette = await datasette_factory(fake_llama_server.config())
+    datasette = await datasette_factory(fake_llama_server.config(autostart=True), start=False)
     manager = datasette._llama_server
     assert get_manager() is manager
-    assert manager.state == "running"
+    await wait_for_state(manager, {"running"})
+    await wait_for_state_snapshot(manager)
     assert [m["id"] for m in manager.models_snapshot] == ["u/a-GGUF:Q4"]
     tasks = {t.name: t for t in datasette._background_tasks.tasks()}
     assert tasks["llama-server"].state == "running"
@@ -378,20 +456,32 @@ async def test_datasette_lifecycle(datasette_factory, fake_llama_server, tmp_pat
     assert tasks["llama-server"].state == "cancelled"
 
 
+async def wait_for_state_snapshot(manager):
+    for _ in range(100):
+        if manager.models_snapshot:
+            return
+        await asyncio.sleep(0.05)
+
+
 @pytest.mark.asyncio
-async def test_startup_alone_does_not_launch(datasette_factory, fake_llama_server):
+async def test_serving_requests_does_not_launch(datasette_factory, fake_llama_server):
     datasette = await datasette_factory(fake_llama_server.config(), start=False)
-    assert datasette._llama_server.state == "stopped"
+    response = await datasette.client.get("/")
+    assert response.status_code == 200
     await asyncio.sleep(0.2)
-    assert fake_llama_server.launches == []
-
-
-@pytest.mark.asyncio
-async def test_autostart_false_registers_no_task(datasette_factory, fake_llama_server):
-    datasette = await datasette_factory(fake_llama_server.config(autostart=False))
-    assert datasette._llama_server.state == "disabled"
+    assert datasette._llama_server.state == "stopped"
     assert "llama-server" not in {t.name for t in datasette._background_tasks.tasks()}
     assert fake_llama_server.launches == []
+
+
+@pytest.mark.asyncio
+async def test_datasette_factory_start_true_is_running(datasette_factory, fake_llama_server):
+    datasette = await datasette_factory(fake_llama_server.config())
+    manager = datasette._llama_server
+    assert manager.state == "running"
+    pid = manager.pid
+    await datasette.invoke_shutdown()
+    assert not pid_alive(pid)
 
 
 @pytest.mark.asyncio
@@ -404,8 +494,8 @@ async def test_not_found_does_not_break_startup(datasette_factory):
 
 @pytest.mark.asyncio
 async def test_shutdown_keeps_newer_manager(datasette_factory, fake_llama_server):
-    first = await datasette_factory(fake_llama_server.config(autostart=False))
-    second = await datasette_factory(fake_llama_server.config(autostart=False))
+    first = await datasette_factory(fake_llama_server.config(), start=False)
+    second = await datasette_factory(fake_llama_server.config(), start=False)
     assert get_manager() is second._llama_server
     await first.invoke_shutdown()
     assert get_manager() is second._llama_server
@@ -420,3 +510,191 @@ async def test_manage_action_registered():
     assert await datasette.allowed(action="manage-llama-server", actor={"id": "root"})
     assert not await datasette.allowed(action="manage-llama-server", actor={"id": "x"})
     assert not await datasette.allowed(action="manage-llama-server", actor=None)
+
+
+# External llama-server (base_url)
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("http://127.0.0.1:8080", "http://127.0.0.1:8080"),
+        ("http://127.0.0.1:8080/", "http://127.0.0.1:8080"),
+        ("http://127.0.0.1:8080/v1", "http://127.0.0.1:8080"),
+        ("http://127.0.0.1:8080/v1/", "http://127.0.0.1:8080"),
+        ("https://llama.example.com/proxy/v1", "https://llama.example.com/proxy"),
+    ],
+)
+def test_normalize_base_url(value, expected):
+    assert normalize_base_url(value) == (expected, None)
+
+
+@pytest.mark.parametrize(
+    "value", ["", "127.0.0.1:8080", "ftp://host", "http://", "http://h:99999", "http://h/?x=1", 8080]
+)
+@pytest.mark.asyncio
+async def test_invalid_base_url_is_failed_state(value, datasette_factory):
+    datasette = await datasette_factory({"base_url": value, "autostart": True})
+    manager = datasette._llama_server
+    assert manager.mode == "external"
+    assert manager.state == "failed"
+    assert "base_url" in manager.error
+    assert manager.should_run is False
+    await manager.enable_model("a/b:Q4")
+    assert manager.llm_models() == []
+    with pytest.raises(LlamaServerError):
+        await manager.ensure_started()
+
+
+@pytest.mark.asyncio
+async def test_external_status_and_router_mode(datasette_factory, external_llama_server):
+    server = external_llama_server(models=[fake_model("u/a-GGUF:Q4")])
+    datasette = await datasette_factory(
+        {"base_url": server.base_url + "/", "path": "/nonexistent", "port": 1, "args": ["--x"]},
+        start=False,
+    )
+    manager = datasette._llama_server
+    status = manager.status()
+    assert status["mode"] == "external"
+    assert status["state"] == "stopped"
+    assert status["router"] is None
+    assert status["base_url"] == server.base_url
+    assert status["binary_path"] is None
+    assert status["port"] is None
+    assert status["pid"] is None
+
+    status = await manager.start()
+    assert status["state"] == "running"
+    assert status["router"] is True
+    assert status["build_info"] == "fake-b1"
+    assert status["pid"] is None and status["port"] is None
+    assert [m["id"] for m in manager.models_snapshot] == ["u/a-GGUF:Q4"]
+    await manager.install_model("u/b-GGUF:Q8")
+    assert len(server.fake.launches) == 1
+
+    await datasette.invoke_shutdown()
+    assert manager.state == "stopped"
+    assert server.alive()
+
+
+@pytest.mark.asyncio
+async def test_external_single_model(datasette_factory, external_llama_server):
+    server = external_llama_server(
+        single_model=True,
+        models=[fake_model("Qwen4-35B-A3B", vision=True, context_length=32768)],
+    )
+    datasette = await datasette_factory({"base_url": server.base_url})
+    manager = datasette._llama_server
+    assert manager.state == "running"
+    assert manager.router is False
+    described = await manager.describe_models()
+    assert described == [
+        {
+            "id": "Qwen4-35B-A3B",
+            "llm_model_id": "llama-server/Qwen4-35B-A3B",
+            "status": "loaded",
+            "failed": False,
+            "exit_code": None,
+            "progress": None,
+            "vision": True,
+            "context_length": 32768,
+            "size": 34164760064,
+            "can_remove": None,
+            "source": None,
+            "enabled": False,
+            "usable": True,
+        }
+    ]
+    before = len(server.fake.requests)
+    for call in (
+        manager.install_model("a/b:Q4"),
+        manager.load_model("Qwen4-35B-A3B"),
+        manager.unload_model("Qwen4-35B-A3B"),
+        manager.delete_model("Qwen4-35B-A3B"),
+    ):
+        with pytest.raises(LlamaServerError) as excinfo:
+            await call
+        assert excinfo.value.message == (
+            f"The llama-server at {server.base_url} is not running in router mode"
+        )
+    assert len(server.fake.requests) == before
+    await manager.enable_model("Qwen4-35B-A3B")
+    assert [(m.llm_model_id, m.vision) for m in manager.llm_models()] == [
+        ("llama-server/Qwen4-35B-A3B", True)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_external_lazy_no_probe(datasette_factory, external_llama_server):
+    server = external_llama_server()
+    before = len(server.fake.requests)
+    datasette = await datasette_factory({"base_url": server.base_url}, start=False)
+    await datasette.client.get("/")
+    await asyncio.sleep(0.2)
+    assert datasette._llama_server.state == "stopped"
+    assert len(server.fake.requests) == before
+
+
+@pytest.mark.asyncio
+async def test_external_run_loop_follows_server(external_llama_server):
+    server = external_llama_server(start=False, models=["u/a-GGUF:Q4"])
+    manager = LlamaServerManager(
+        {"base_url": server.base_url, "autostart": True}, refresh_interval=0.1
+    )
+    assert manager.should_run
+    task = asyncio.create_task(manager.run())
+    try:
+        await wait_for_state(manager, {"failed"})
+        assert manager.error.startswith(f"Could not reach llama-server at {server.base_url}")
+        assert manager.router is None
+        server.start()
+        await wait_for_state(manager, {"running"})
+        assert manager.router is True
+        assert [m["id"] for m in manager.models_snapshot] == ["u/a-GGUF:Q4"]
+        server.stop()
+        await wait_for_state(manager, {"failed"})
+        server.start()
+        await wait_for_state(manager, {"running"})
+    finally:
+        task.cancel()
+        await manager.stop()
+    assert server.alive()
+
+
+@pytest.mark.asyncio
+async def test_external_autostart_background_task_and_shutdown(
+    datasette_factory, external_llama_server
+):
+    server = external_llama_server()
+    datasette = await datasette_factory(
+        {"base_url": server.base_url, "autostart": True}, start=False
+    )
+    manager = datasette._llama_server
+    await wait_for_state(manager, {"running"})
+    await datasette.invoke_shutdown()
+    assert server.alive()
+    assert manager.state == "stopped"
+
+
+@pytest.mark.asyncio
+async def test_default_without_base_url_launches_own_server(
+    datasette_factory, fake_llama_server, monkeypatch
+):
+    """No base_url: launch our own llama-server on an unused port with a random key."""
+    keys = []
+    for _ in range(2):
+        datasette = await datasette_factory(fake_llama_server.config())
+        manager = datasette._llama_server
+        assert manager.mode == "managed"
+        assert manager.state == "running"
+        assert manager.pid is not None
+        assert manager.base_url == f"http://127.0.0.1:{manager.port}"
+        keys.append(manager._api_key)
+        await datasette.invoke_shutdown()
+    launches = fake_llama_server.launches
+    assert len(launches) == 2
+    assert all(launch["has_api_key"] for launch in launches)
+    assert keys[0] != keys[1] and len(keys[0]) >= 32
+    assert {r["authorization"] for r in fake_llama_server.requests if r["path"] == "/props"} == {
+        f"Bearer {key}" for key in keys
+    }

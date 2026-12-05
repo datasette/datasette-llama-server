@@ -21,25 +21,27 @@ import secrets
 import shutil
 import signal
 import socket
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx2
 
 DEFAULT_ARGS = ["--models-max", "1"]
 ENABLED_MODELS_TABLE = "llama_server_enabled_models"
 LLM_MODEL_PREFIX = "llama-server/"
+MANAGED = "managed"
+EXTERNAL = "external"
 COMPANION_PACKAGE = "datasette_llama_server_mac"
 
 # Manager states, as reported by ``LlamaServerManager.state``
 NOT_FOUND = "not_found"
-DISABLED = "disabled"
 STOPPED = "stopped"
 STARTING = "starting"
 RUNNING = "running"
 STOPPING = "stopping"
 FAILED = "failed"
-STATES = (NOT_FOUND, DISABLED, STOPPED, STARTING, RUNNING, STOPPING, FAILED)
+STATES = (NOT_FOUND, STOPPED, STARTING, RUNNING, STOPPING, FAILED)
 
 # Router statuses for models whose files are not complete yet
 UNUSABLE_MODEL_STATUSES = {"downloading", "incomplete"}
@@ -85,12 +87,15 @@ class LlmModelRecord:
 
 
 @dataclass(frozen=True)
-class LlmModelsInfo:
-    """Everything the LLM ``register_models`` hook needs, gathered without I/O."""
+class LlmConnection:
+    """Where a prompt should be sent, from ``LlamaServerManager.connection()``.
+
+    ``api_base`` ends in ``/v1``. ``api_key`` is None for an external
+    server configured without a key: send no Authorization header then.
+    """
 
     api_base: str
-    api_key: str
-    models: list[LlmModelRecord] = field(default_factory=list)
+    api_key: str | None
 
 
 def llm_model_id(router_model_id: str) -> str:
@@ -110,12 +115,21 @@ def describe_model(record: dict, enabled: bool = False) -> dict:
     ``status.value``: unloaded, loading, loaded, sleeping, downloading or
     incomplete), ``failed`` and ``exit_code`` (set when a load failed),
     ``progress`` (``{"done": int, "total": int}`` summed over every file
-    being downloaded, or None), ``vision``, ``context_length``,
-    ``can_remove``, ``source``, ``enabled`` and ``usable`` (False while
-    the files are still downloading or incomplete).
+    being downloaded, or None), ``vision``, ``context_length``, ``size``
+    (bytes, or None when unknown), ``can_remove``, ``source``, ``enabled``
+    and ``usable`` (False while the files are still downloading or
+    incomplete).
+
+    A plain single-model llama-server lists its one model without a
+    ``status``; that model is reported as ``loaded``. Its context length
+    and size come from ``meta.n_ctx`` and ``meta.size``.
     """
     status = record.get("status") or {}
-    value = status.get("value")
+    value = status.get("value") if "status" in record else "loaded"
+    meta = record.get("meta") or {}
+    context_length = record.get("context_length")
+    if context_length is None:
+        context_length = meta.get("n_ctx")
     progress = None
     if status.get("progress"):
         done = total = 0
@@ -131,12 +145,37 @@ def describe_model(record: dict, enabled: bool = False) -> dict:
         "exit_code": status.get("exit_code"),
         "progress": progress,
         "vision": model_supports_vision(record),
-        "context_length": record.get("context_length"),
+        "context_length": context_length,
+        "size": meta.get("size"),
         "can_remove": record.get("can_remove"),
         "source": record.get("source"),
         "enabled": enabled,
         "usable": value not in UNUSABLE_MODEL_STATUSES,
     }
+
+
+def normalize_base_url(value) -> tuple[str | None, str | None]:
+    """Normalise the ``base_url`` config value.
+
+    Strips a trailing slash and a trailing ``/v1``. Returns ``(url, None)``,
+    or ``(None, error)`` unless it is an http(s) URL with a host and no
+    query string or fragment. A path prefix (for a reverse proxy) is kept.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return None, f"base_url must be an http:// or https:// URL, got {value!r}"
+    url = value.strip().rstrip("/")
+    if url.endswith("/v1"):
+        url = url[: -len("/v1")].rstrip("/")
+    try:
+        parsed = urlparse(url)
+        parsed.port
+    except ValueError as ex:
+        return None, f"Invalid base_url {value!r}: {ex}"
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return None, f"base_url must be an http:// or https:// URL, got {value!r}"
+    if parsed.query or parsed.fragment or parsed.params:
+        return None, f"base_url must not have a query string or fragment, got {value!r}"
+    return url, None
 
 
 def _find_on_path() -> str | None:
@@ -214,13 +253,21 @@ def _now() -> str:
 
 
 class LlamaServerManager:
-    """Runs and talks to one llama-server router process.
+    """Runs and talks to one llama-server router process, or connects to
+    an existing llama-server.
 
     Construct with the plugin configuration dict (keys ``path``, ``port``,
-    ``args``, ``autostart``) and optionally the Datasette internal
-    database used to persist enabled models. All lifecycle and API methods
-    are async and must be called from the event loop that started the
-    process.
+    ``args``, ``autostart``, ``base_url``, ``api_key``) and optionally the
+    Datasette internal database used to persist enabled models. All
+    lifecycle and API methods are async and must be called from the event
+    loop that started the process.
+
+    ``mode`` is ``"managed"`` (we launch llama-server on a free port with a
+    random key) unless ``base_url`` is configured, which selects
+    ``"external"``: nothing is ever launched, signalled or killed;
+    ``path``, ``port`` and ``args`` are ignored; ``api_key`` (optional) is
+    sent as a Bearer token; ``start()`` / ``run()`` probe the server and
+    the state moves between ``running`` and ``failed`` as it comes and goes.
 
     ``startup_timeout`` is how long ``start()`` waits for ``/health``;
     ``stop_timeout`` is the grace period between SIGTERM and SIGKILL;
@@ -242,22 +289,38 @@ class LlamaServerManager:
         self.startup_timeout = startup_timeout
         self.stop_timeout = stop_timeout
         self.refresh_interval = refresh_interval
-        self.autostart = bool(self.config.get("autostart", True))
+        self.autostart = bool(self.config.get("autostart", False))
         args = self.config.get("args")
         self.extra_args = list(DEFAULT_ARGS if args is None else args)
 
-        self.binary_path, self.binary_source, error = discover_binary(
-            self.config.get("path")
-        )
-        if self.binary_path is None:
-            self._state = NOT_FOUND
-            self._error = error
+        self.mode = EXTERNAL if self.config.get("base_url") is not None else MANAGED
+        self._external_url: str | None = None
+        self._configured_api_key: str | None = None
+        self.router: bool | None = None
+
+        if self.mode == EXTERNAL:
+            self.binary_path = self.binary_source = None
+            self._external_url, error = normalize_base_url(self.config["base_url"])
+            self._configured_api_key = self.config.get("api_key") or None
+            if self._external_url is None:
+                self._state = FAILED
+                self._error = error
+            else:
+                self._state = STOPPED
+                self._error = None
         else:
-            self._state = STOPPED if self.autostart else DISABLED
-            self._error = None
+            self.binary_path, self.binary_source, error = discover_binary(
+                self.config.get("path")
+            )
+            if self.binary_path is None:
+                self._state = NOT_FOUND
+                self._error = error
+            else:
+                self._state = STOPPED
+                self._error = None
 
         self.port: int | None = None
-        self._api_key: str | None = None
+        self._api_key: str | None = self._configured_api_key
         self._process: asyncio.subprocess.Process | None = None
         self._pgid: int | None = None
         self._log: collections.deque[str] = collections.deque(maxlen=log_lines)
@@ -270,7 +333,13 @@ class LlamaServerManager:
         self.started_at: str | None = None
         self.exit_code: int | None = None
 
-        self._enabled: set[str] = set()
+        # router model id -> vision flag, mirrored from the internal database
+        self._enabled: dict[str, bool] = {}
+        self._ensure_task: asyncio.Task | None = None
+        try:
+            self.loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            self.loop = None
         self._models: list[dict] = []
         self._models_fetched_at: str | None = None
 
@@ -278,7 +347,7 @@ class LlamaServerManager:
 
     @property
     def state(self) -> str:
-        """One of ``STATES``: not_found, disabled, stopped, starting,
+        """One of ``STATES``: not_found, stopped, starting,
         running, stopping or failed."""
         return self._state
 
@@ -296,7 +365,10 @@ class LlamaServerManager:
 
     @property
     def base_url(self) -> str | None:
-        """Router API base URL, e.g. ``http://127.0.0.1:8123``, while a process exists."""
+        """API base URL without ``/v1``: the configured external URL, or for
+        a managed server ``http://127.0.0.1:<port>`` while a process exists."""
+        if self.mode == EXTERNAL:
+            return self._external_url
         if self.port is None:
             return None
         return f"http://127.0.0.1:{self.port}"
@@ -307,7 +379,13 @@ class LlamaServerManager:
 
     @property
     def should_run(self) -> bool:
-        """Whether the Datasette background task should call ``run()``."""
+        """Whether the Datasette background task should call ``run()``.
+
+        True only with ``autostart: true`` (and, for a managed server, a
+        binary). By default llama-server starts lazily: ``ensure_started()``
+        launches it on the first prompt."""
+        if self.mode == EXTERNAL:
+            return self.autostart and self._external_url is not None
         return self.autostart and self.binary_path is not None
 
     def log_tail(self, lines: int | None = None) -> list[str]:
@@ -320,7 +398,9 @@ class LlamaServerManager:
     def status(self, log_lines: int = 50) -> dict:
         """A JSON-serializable snapshot for the UI.
 
-        Keys: ``state``, ``error``, ``binary_path``, ``binary_source``,
+        Keys: ``state``, ``error``, ``mode`` (managed or external),
+        ``router`` (True, False, or None when unknown), ``binary_path``,
+        ``binary_source``,
         ``autostart``, ``port``, ``pid``, ``base_url``, ``build_info``,
         ``started_at``, ``exit_code``, ``enabled_models`` (sorted list),
         ``models_fetched_at`` and ``log`` (last ``log_lines`` lines).
@@ -329,6 +409,8 @@ class LlamaServerManager:
         return {
             "state": self._state,
             "error": self._error,
+            "mode": self.mode,
+            "router": self.router,
             "binary_path": self.binary_path,
             "binary_source": self.binary_source,
             "autostart": self.autostart,
@@ -364,11 +446,18 @@ class LlamaServerManager:
         """Start llama-server and wait until ``/health`` answers.
 
         Idempotent: does nothing if already starting or running, or if the
-        state is ``not_found`` or ``disabled``. On failure the state
+        state is ``not_found``. In external mode this probes the server
+        instead. On failure the state
         becomes ``failed`` with ``error`` set and the log tail holding the
         process output; no exception is raised. Returns ``status()``.
         """
-        if self._state in (NOT_FOUND, DISABLED):
+        if self._state == NOT_FOUND:
+            return self.status()
+        self.loop = asyncio.get_running_loop()
+        if self.mode == EXTERNAL:
+            if self._external_url is not None:
+                self._stop_requested = False
+                await self.probe()
             return self.status()
         async with self._start_lock:
             if self._state in (STARTING, RUNNING):
@@ -387,6 +476,7 @@ class LlamaServerManager:
         self._error = None
         self.exit_code = None
         self.props = None
+        self.router = None
         self._models = []
         self._models_fetched_at = None
         self._stop_requested = False
@@ -525,6 +615,13 @@ class LlamaServerManager:
         after ``stop_timeout`` seconds. Idempotent. Returns ``status()``."""
         process = self._process
         self._stop_requested = True
+        if self.mode == EXTERNAL:
+            # Never touch an external process: just stop using it
+            if self._state == RUNNING:
+                self._state = STOPPED
+                self._note(f"stopped using {self._external_url}")
+            self._models = []
+            return self.status()
         if process is None:
             return self.status()
         previous = self._state
@@ -539,6 +636,7 @@ class LlamaServerManager:
         self._process = None
         self._pgid = None
         self._api_key = None
+        self.router = None
         self._models = []
         if self._atexit_registered:
             atexit.unregister(self._atexit_kill)
@@ -551,7 +649,9 @@ class LlamaServerManager:
     async def restart(self) -> dict:
         """``stop()`` then ``start()``; returns ``status()``."""
         await self.stop()
-        if self._state in (NOT_FOUND, DISABLED):
+        if self._state == NOT_FOUND:
+            return self.status()
+        if self.mode == EXTERNAL and self._external_url is None:
             return self.status()
         self._state = STOPPED
         return await self.start()
@@ -571,22 +671,146 @@ class LlamaServerManager:
     async def run(self) -> None:
         """Body of the Datasette background task: start the server, then
         refresh the model snapshot every ``refresh_interval`` seconds while
-        it is running. Runs until cancelled."""
+        it is running. For an external server it re-probes every
+        ``refresh_interval`` seconds instead (unless ``stop()`` was called),
+        so the state follows the server. Runs until cancelled."""
         await self.start()
         while True:
             await asyncio.sleep(self.refresh_interval)
-            if self._state == RUNNING:
+            if self.mode == EXTERNAL:
+                if not self._stop_requested and self._external_url is not None:
+                    await self.probe()
+            elif self._state == RUNNING:
                 try:
                     await self.list_models()
                 except LlamaServerError:
                     pass
 
+    async def ensure_started(self) -> None:
+        """Return once the server is usable, starting it if needed.
+
+        Called before every prompt. A managed server that is stopped or
+        failed is (re)started; concurrent callers share one start attempt.
+        An external server gets a quick ``/health`` check, plus a full
+        probe if it is not known to be running. Raises ``LlamaServerError``
+        with a message suitable for a chat user if it cannot be used.
+        """
+        if self.mode == EXTERNAL:
+            if self._external_url is None:
+                raise LlamaServerError(self._error or "Invalid base_url")
+            self._stop_requested = False
+            if self._state == RUNNING and self.props is not None:
+                try:
+                    async with httpx2.AsyncClient(timeout=5.0) as client:
+                        response = await client.get(
+                            f"{self._external_url}/health", headers=self._auth_headers()
+                        )
+                    if response.status_code == 200:
+                        return
+                except httpx2.HTTPError:
+                    pass
+            await self.probe()
+            if self._state != RUNNING:
+                raise LlamaServerError(self._error or "llama-server is not available")
+            return
+        if self._state == NOT_FOUND:
+            raise LlamaServerError(
+                "llama-server is not installed, so local models cannot run: "
+                + (self._error or "binary not found")
+            )
+        if (
+            self._state == RUNNING
+            and self._process is not None
+            and self._process.returncode is None
+        ):
+            return
+        if self._ensure_task is None or self._ensure_task.done():
+            self._ensure_task = asyncio.ensure_future(self._ensure_start())
+        # Shielded so a cancelled prompt does not cancel a start others wait on
+        await asyncio.shield(self._ensure_task)
+        if self._state != RUNNING:
+            raise LlamaServerError(
+                "llama-server could not be started: " + (self._error or self._state)
+            )
+
+    async def _ensure_start(self) -> None:
+        if self._state in (RUNNING, FAILED) and (
+            self._process is None or self._process.returncode is not None
+        ):
+            self._state = STOPPED
+        await self.start()
+
+    async def connection(self) -> LlmConnection:
+        """``ensure_started()``, then the ``api_base`` and key for a prompt."""
+        await self.ensure_started()
+        return self.current_connection()
+
+    def current_connection(self) -> LlmConnection | None:
+        """The connection details if the server is running now, else None. No I/O."""
+        if self._state != RUNNING or self.base_url is None:
+            return None
+        if self.mode == MANAGED and self._api_key is None:
+            return None
+        return LlmConnection(api_base=f"{self.base_url}/v1", api_key=self._api_key)
+
+    async def probe(self) -> bool:
+        """External mode: check ``/health``, then ``/props`` and the model
+        list. Sets the state to ``running`` or ``failed`` and returns
+        whether it is running."""
+        url = self._external_url
+        try:
+            async with httpx2.AsyncClient(timeout=5.0) as client:
+                response = await client.get(f"{url}/health", headers=self._auth_headers())
+            if response.status_code != 200:
+                raise LlamaServerError(
+                    f"health check returned HTTP {response.status_code}",
+                    status_code=response.status_code,
+                )
+            await self.refresh_props(_probing=True)
+            await self.list_models(_probing=True)
+        except (httpx2.HTTPError, LlamaServerError) as ex:
+            message = ex.message if isinstance(ex, LlamaServerError) else str(ex)
+            error = f"Could not reach llama-server at {url}: {message}"
+            if self._state != FAILED or self._error != error:
+                self._note(error)
+            self._state = FAILED
+            self._error = error
+            self.router = None
+            self._models = []
+            return False
+        if self._state != RUNNING:
+            self._note(
+                f"connected to {url} ("
+                + ("router mode" if self.router else "single-model mode")
+                + ")"
+            )
+            if self.started_at is None or self._state == FAILED:
+                self.started_at = _now()
+        self._state = RUNNING
+        self._error = None
+        return True
+
+    def _auth_headers(self) -> dict:
+        if self._api_key:
+            return {"Authorization": f"Bearer {self._api_key}"}
+        return {}
+
+    def _require_router(self) -> None:
+        if self.router is False:
+            raise LlamaServerError(
+                f"The llama-server at {self.base_url} is not running in router mode"
+            )
+
     # Router API
 
-    async def _request(self, method: str, path: str, *, json=None, params=None, timeout=30.0):
-        if self._state != RUNNING or self._api_key is None:
+    async def _request(
+        self, method: str, path: str, *, json=None, params=None, timeout=30.0, _probing=False
+    ):
+        if not _probing and (
+            self._state != RUNNING or (self.mode == MANAGED and self._api_key is None)
+        ):
             raise LlamaServerError(f"llama-server is not running (state: {self._state})")
-        headers = {"Authorization": f"Bearer {self._api_key}"}
+        headers = self._auth_headers()
         try:
             async with httpx2.AsyncClient(timeout=timeout) as client:
                 response = await client.request(
@@ -615,18 +839,23 @@ class LlamaServerManager:
             raise LlamaServerError(message, status_code=response.status_code, body=data)
         return data
 
-    async def refresh_props(self) -> dict:
-        """``GET /props``; stores and returns it (``build_info`` holds the build)."""
-        self.props = await self._request("GET", "/props")
+    async def refresh_props(self, _probing=False) -> dict:
+        """``GET /props``; stores and returns it (``build_info`` holds the
+        build). Sets ``router``: True when ``role`` is ``router``."""
+        props = await self._request("GET", "/props", _probing=_probing)
+        self.props = props if isinstance(props, dict) else {}
+        self.router = self.props.get("role") == "router"
         return self.props
 
-    async def list_models(self) -> list[dict]:
+    async def list_models(self, _probing=False) -> list[dict]:
         """``GET /models``: the router's raw model records (see
-        ``describe_model()``). Also updates the snapshot the LLM hook reads."""
-        data = await self._request("GET", "/models")
+        ``describe_model()``). Also updates the snapshot the LLM hook reads.
+        Works for a single-model server too (one record, no ``status``)."""
+        data = await self._request("GET", "/models", _probing=_probing)
         models = list((data or {}).get("data") or [])
         self._models = models
         self._models_fetched_at = _now()
+        await self._refresh_enabled_vision(models)
         return models
 
     async def describe_models(self) -> list[dict]:
@@ -639,19 +868,23 @@ class LlamaServerManager:
     async def install_model(self, model_id: str) -> dict:
         """``POST /models``: start (or resume) a non-blocking download of
         ``user/repo:quant`` from Hugging Face. Poll ``list_models()`` for progress."""
+        self._require_router()
         return await self._request("POST", "/models", json={"model": model_id})
 
     async def load_model(self, model_id: str) -> dict:
         """``POST /models/load``."""
+        self._require_router()
         return await self._request("POST", "/models/load", json={"model": model_id}, timeout=300)
 
     async def unload_model(self, model_id: str) -> dict:
         """``POST /models/unload``; pauses a download in progress."""
+        self._require_router()
         return await self._request("POST", "/models/unload", json={"model": model_id})
 
     async def delete_model(self, model_id: str) -> dict:
         """``DELETE /models?model=<id>``: remove a cached model or partial download.
         The model is dropped from the snapshot; its enabled flag is kept."""
+        self._require_router()
         result = await self._request("DELETE", "/models", params={"model": model_id})
         self._models = [m for m in self._models if m.get("id") != model_id]
         return result
@@ -662,6 +895,12 @@ class LlamaServerManager:
     def enabled_models(self) -> frozenset[str]:
         """Router model ids the operator enabled for LLM (in-memory mirror)."""
         return frozenset(self._enabled)
+
+    def _snapshot_record(self, model_id: str) -> dict | None:
+        for record in self._models:
+            if record.get("id") == model_id:
+                return record
+        return None
 
     @property
     def models_snapshot(self) -> list[dict]:
@@ -675,6 +914,7 @@ class LlamaServerManager:
             f"""
             create table if not exists {ENABLED_MODELS_TABLE} (
                 model_id text primary key,
+                vision integer not null default 0,
                 enabled_at text
             )
             """
@@ -685,20 +925,43 @@ class LlamaServerManager:
         if self.internal_db is not None:
             await self.ensure_table()
             rows = await self.internal_db.execute(
-                f"select model_id from {ENABLED_MODELS_TABLE}"
+                f"select model_id, vision from {ENABLED_MODELS_TABLE} order by enabled_at, model_id"
             )
-            self._enabled = {row["model_id"] for row in rows}
+            self._enabled = {row["model_id"]: bool(row["vision"]) for row in rows}
         return self.enabled_models
 
-    async def enable_model(self, model_id: str) -> None:
-        """Register ``model_id`` with LLM (once it is present in the router's list)."""
+    async def enable_model(self, model_id: str, vision: bool | None = None) -> None:
+        """Register ``model_id`` with LLM. Works while the server is stopped.
+
+        ``vision`` defaults to what the latest model snapshot says, else the
+        value already stored, else False. It is corrected automatically by
+        later ``list_models()`` calls.
+        """
+        if vision is None:
+            record = self._snapshot_record(model_id)
+            if record is not None:
+                vision = model_supports_vision(record)
+            else:
+                vision = self._enabled.get(model_id, False)
         if self.internal_db is not None:
             await self.ensure_table()
             await self.internal_db.execute_write(
-                f"insert or ignore into {ENABLED_MODELS_TABLE} (model_id, enabled_at) values (?, ?)",
-                [model_id, _now()],
+                f"""
+                insert into {ENABLED_MODELS_TABLE} (model_id, vision, enabled_at)
+                values (?, ?, ?)
+                on conflict(model_id) do update set vision = excluded.vision
+                """,
+                [model_id, int(vision), _now()],
             )
-        self._enabled.add(model_id)
+        self._enabled[model_id] = bool(vision)
+
+    async def _refresh_enabled_vision(self, models: list[dict]) -> None:
+        for record in models:
+            model_id = record.get("id")
+            if model_id in self._enabled:
+                vision = model_supports_vision(record)
+                if self._enabled[model_id] != vision:
+                    await self.enable_model(model_id, vision=vision)
 
     async def disable_model(self, model_id: str) -> None:
         if self.internal_db is not None:
@@ -706,36 +969,38 @@ class LlamaServerManager:
             await self.internal_db.execute_write(
                 f"delete from {ENABLED_MODELS_TABLE} where model_id = ?", [model_id]
             )
-        self._enabled.discard(model_id)
+        self._enabled.pop(model_id, None)
 
     # LLM hook support
 
-    def llm_models(self) -> LlmModelsInfo | None:
-        """What the LLM ``register_models`` hook needs. Synchronous and I/O-free.
+    def llm_models(self) -> list[LlmModelRecord]:
+        """The models the LLM ``register_models`` hook should register.
 
-        Returns None unless the server is running. Otherwise lists models
-        that are enabled and present in the latest model snapshot, skipping
-        ones still downloading or incomplete, in snapshot order.
+        Synchronous and I/O-free; works whether or not the server is
+        running, from the persisted enabled list. Empty when the managed
+        binary was not found or ``base_url`` is invalid, since prompts
+        could never work. Models the latest snapshot shows as still
+        downloading or incomplete are left out.
         """
-        if self._state != RUNNING or self._api_key is None or self.port is None:
-            return None
+        if self._state == NOT_FOUND:
+            return []
+        if self.mode == EXTERNAL and self._external_url is None:
+            return []
         records = []
-        for record in self._models:
-            router_id = record.get("id")
-            if router_id not in self._enabled:
-                continue
-            if ((record.get("status") or {}).get("value")) in UNUSABLE_MODEL_STATUSES:
+        for router_id, vision in self._enabled.items():
+            record = self._snapshot_record(router_id)
+            if record is not None and (
+                (record.get("status") or {}).get("value") in UNUSABLE_MODEL_STATUSES
+            ):
                 continue
             records.append(
                 LlmModelRecord(
                     llm_model_id=llm_model_id(router_id),
                     router_model_id=router_id,
-                    vision=model_supports_vision(record),
+                    vision=vision,
                 )
             )
-        return LlmModelsInfo(
-            api_base=f"{self.base_url}/v1", api_key=self._api_key, models=records
-        )
+        return records
 
 
 def manager_from_datasette(datasette, **kwargs: Any) -> LlamaServerManager:

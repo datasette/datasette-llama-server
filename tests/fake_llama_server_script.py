@@ -73,6 +73,28 @@ def router_record(model, argv):
     }
 
 
+def single_model_record(model):
+    # Shape of GET /models on a plain llama-server started with one model
+    modalities = model.get("input_modalities") or ["text"]
+    return {
+        "id": model["id"],
+        "aliases": [model["id"]],
+        "tags": [],
+        "object": "model",
+        "architecture": {
+            "input_modalities": modalities,
+            "output_modalities": ["text"],
+        },
+        "created": 1796439867,
+        "owned_by": "llamacpp",
+        "meta": {
+            "n_ctx": model.get("context_length", 32768),
+            "n_ctx_train": 1048576,
+            "size": model.get("size", 34164760064),
+        },
+    }
+
+
 def find(state, model_id):
     for model in state["models"]:
         if model["id"] == model_id:
@@ -132,6 +154,7 @@ class Handler(BaseHTTPRequestHandler):
                 {"method": method, "path": path, "authorization": authorization}
             )
             health_status = state.get("health_status", 200)
+            single_model = bool(state.get("single_model"))
         if path == "/health":
             if health_status == 200:
                 return self.send_json(200, {"status": "ok"})
@@ -139,6 +162,22 @@ class Handler(BaseHTTPRequestHandler):
         if API_KEY and authorization != f"Bearer {API_KEY}":
             return self.error(401, "Invalid API Key", "authentication_error")
         body = self.read_body() if method == "POST" else {}
+        if path == "/props" and method == "GET" and single_model:
+            state = read_state()
+            return self.send_json(
+                200,
+                {
+                    "model_alias": state["models"][0]["id"] if state["models"] else "",
+                    "model_path": "/models/fake.gguf",
+                    "build_info": state.get("build_info", "fake-b1"),
+                },
+            )
+        if path == "/models" and method == "GET" and single_model:
+            state = read_state()
+            data = [single_model_record(m) for m in state["models"]]
+            return self.send_json(200, {"data": data, "object": "list"})
+        if single_model and path.startswith("/models"):
+            return self.error(404, "File Not Found", "not_found_error")
         if path == "/props" and method == "GET":
             state = read_state()
             return self.send_json(
@@ -219,7 +258,7 @@ class Handler(BaseHTTPRequestHandler):
                 {"authorization": authorization, "body": body}
             )
             model = find(state, model_id)
-            if model is not None:
+            if model is not None and not state.get("single_model"):
                 model["status"] = "loaded"
             reply = state.get("chat_reply", "Hello from the fake llama-server")
         if model is None:
