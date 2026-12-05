@@ -1082,7 +1082,7 @@
     if (model.progress && model.progress.total) return model.progress;
     if (!model.download) return null;
     const [repo, quant] = splitId(model.id);
-    if (!quant || !REPO_RE.test(repo)) return null;
+    if (!REPO_RE.test(repo)) return null;
     lookupRepoFiles(repo);
     const files = repoFiles.get(repo);
     if (!files) return null;
@@ -1090,7 +1090,24 @@
     const oidOf = (file) => (file.lfs && file.lfs.oid) || null;
     const sizeOf = (file) => (typeof file.size === "number" ? file.size : (file.lfs && file.lfs.size) || 0);
     const ggufs = files.filter((file) => file && typeof file.path === "string" && /\.gguf$/i.test(file.path));
-    const wanted = ggufs.filter((file) => ggufQuant(file.path) === quant.toUpperCase());
+    let wantedQuant = quant ? quant.toUpperCase() : null;
+    if (!wantedQuant) {
+      // Installed without a quantization, so llama-server chose one. Work
+      // out which from the files on disk: a repository can share one file
+      // between many quantizations, so take the one with the most files
+      // present, and llama-server's default if that is still a tie.
+      const present = new Map();
+      for (const file of ggufs) {
+        const fileQuant = ggufQuant(file.path);
+        if (fileQuant && onDisk.has(oidOf(file))) present.set(fileQuant, (present.get(fileQuant) || 0) + 1);
+      }
+      const most = Math.max(0, ...present.values());
+      const candidates = [...present].filter(([, count]) => count === most).map(([name]) => name);
+      if (candidates.length === 1) wantedQuant = candidates[0];
+      else if (candidates.includes("Q4_K_M")) wantedQuant = "Q4_K_M";
+      else return null;
+    }
+    const wanted = ggufs.filter((file) => ggufQuant(file.path) === wantedQuant);
     if (!wanted.length) return null;
     // llama-server also fetches one vision projector when the repo has any
     const mmproj = ggufs
