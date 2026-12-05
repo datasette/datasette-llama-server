@@ -417,3 +417,27 @@ async def test_router_errors_without_response_map_to_503(
     await wait_for_state(manager, {"failed"})
     response = await post(datasette, "install", {"model": MODEL})
     assert response.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_download_without_router_progress_reports_blobs(
+    datasette_factory, fake_llama_server, tmp_path, monkeypatch
+):
+    # llama-server b12774 lists a download with no byte counts
+    cache = tmp_path / "hf-cache"
+    blobs = cache / "models--org--Model-GGUF" / "blobs"
+    blobs.mkdir(parents=True)
+    (blobs / "abc").write_bytes(b"x" * 50)
+    (blobs / "def.downloadInProgress").write_bytes(b"x" * 20)
+    monkeypatch.setenv("HF_HUB_CACHE", str(cache))
+    fake_llama_server.set_models(fake_model(MODEL, status="incomplete"), "org/Other-GGUF:Q4_K_M")
+    datasette = await running_datasette(datasette_factory, fake_llama_server)
+    data = await status(datasette)
+    assert model_by_id(data, MODEL)["download"] == {
+        "blobs": [
+            {"oid": "abc", "size": 50, "partial": False},
+            {"oid": "def", "size": 20, "partial": True},
+        ],
+        "partial_bytes": 20,
+    }
+    assert "download" not in model_by_id(data, "org/Other-GGUF:Q4_K_M")

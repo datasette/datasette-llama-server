@@ -25,6 +25,8 @@
   let lastState = null;
   let lastModelStatuses = new Map();
   const toolSupport = new Map();
+  // repo -> Hugging Face file listing, null while loading or unavailable
+  const repoFiles = new Map();
   let searchResults = null;
   let searchInstalledKey = null;
   let quantChoice = null;
@@ -575,10 +577,63 @@
     );
   }
 
+  function lookupRepoFiles(repo) {
+    if (repoFiles.has(repo)) return;
+    repoFiles.set(repo, null);
+    fetch(HF + "/api/models/" + hfRepoPath(repo) + "/tree/main?recursive=true")
+      .then((response) => (response.ok ? response.json() : null))
+      .then((files) => {
+        if (!Array.isArray(files)) return;
+        repoFiles.set(repo, files);
+        if (status) withFocus(renderModels);
+      })
+      .catch(() => {
+        // Best effort: the card falls back to bytes downloaded so far
+      });
+  }
+
+  // Some llama-server builds list a download with no byte counts. The
+  // status API then reports the blobs in the model's cache directory, each
+  // named after its sha256. Hugging Face gives the sha256 and full size of
+  // every file, so the two together give the progress.
+  function downloadProgress(model) {
+    if (model.progress && model.progress.total) return model.progress;
+    if (!model.download) return null;
+    const [repo, quant] = splitId(model.id);
+    if (!quant || !REPO_RE.test(repo)) return null;
+    lookupRepoFiles(repo);
+    const files = repoFiles.get(repo);
+    if (!files) return null;
+    const onDisk = new Map(model.download.blobs.map((blob) => [blob.oid, blob]));
+    const oidOf = (file) => (file.lfs && file.lfs.oid) || null;
+    const sizeOf = (file) => (typeof file.size === "number" ? file.size : (file.lfs && file.lfs.size) || 0);
+    const ggufs = files.filter((file) => file && typeof file.path === "string" && /\.gguf$/i.test(file.path));
+    const wanted = ggufs.filter((file) => ggufQuant(file.path) === quant.toUpperCase());
+    if (!wanted.length) return null;
+    // llama-server also fetches one vision projector when the repo has any
+    const mmproj = ggufs
+      .filter((file) => /^mmproj/i.test(file.path.split("/").pop()))
+      .sort((a, b) => a.path.localeCompare(b.path));
+    const arrived = mmproj.filter((file) => onDisk.has(oidOf(file)));
+    if (arrived.length) wanted.push(...arrived);
+    else if (mmproj.length) wanted.push(mmproj[0]);
+    let done = 0;
+    let total = 0;
+    for (const file of wanted) {
+      const size = sizeOf(file);
+      total += size;
+      const blob = onDisk.get(oidOf(file));
+      if (blob) done += Math.min(blob.size, size);
+    }
+    return total ? { done, total } : null;
+  }
+
   function progressBlock(model) {
+    const progress = downloadProgress(model);
+    const soFar = model.download ? model.download.partial_bytes : 0;
     if (model.status === "downloading") {
-      const done = model.progress ? model.progress.done : 0;
-      const total = model.progress ? model.progress.total : 0;
+      const done = progress ? progress.done : 0;
+      const total = progress ? progress.total : 0;
       const pct = total ? Math.floor((done / total) * 100) : null;
       return el(
         "div",
@@ -588,22 +643,26 @@
           : el("progress", { "aria-label": "Downloading " + model.id }),
         el("p", {
           class: "ls-progress-text",
-          text: total ? formatBytes(done) + " of " + formatBytes(total) + " · " + pct + "%" : "Starting download",
+          text: total
+            ? formatBytes(done) + " of " + formatBytes(total) + " · " + pct + "%"
+            : soFar
+              ? formatBytes(soFar) + " downloaded so far"
+              : "Starting download",
         })
       );
     }
-    if (model.status === "incomplete" && model.progress && model.progress.total) {
+    if (model.status === "incomplete" && progress && progress.total) {
       return el(
         "div",
         { class: "ls-progress-block" },
         el("progress", {
-          max: model.progress.total,
-          value: model.progress.done,
+          max: progress.total,
+          value: progress.done,
           "aria-label": "Paused download of " + model.id,
         }),
         el("p", {
           class: "ls-progress-text",
-          text: formatBytes(model.progress.done) + " of " + formatBytes(model.progress.total) + " downloaded",
+          text: formatBytes(progress.done) + " of " + formatBytes(progress.total) + " downloaded",
         })
       );
     }
@@ -925,6 +984,21 @@
     setResults(cards);
   }
 
+  // The quantization a .gguf file belongs to, or null for files that are
+  // not model weights
+  function ggufQuant(path) {
+    const parts = path.split("/");
+    const name = parts[parts.length - 1];
+    if (!/\.gguf$/i.test(name) || /^mmproj/i.test(name)) return null;
+    // Draft-head sidecars are not model quantizations, and llama-server
+    // only downloads them when asked to
+    if (/^(mtp|dflash|eagle3|dspark)[-_.]/i.test(name)) return null;
+    const stem = name.replace(/\.gguf$/i, "").replace(SHARD_RE, "");
+    let match = stem.match(QUANT_RE);
+    if (!match && parts.length > 1) match = parts[parts.length - 2].match(QUANT_RE);
+    return (match ? match[1] : stem).toUpperCase();
+  }
+
   // Group a repository's .gguf files into quantizations
   function groupQuants(files) {
     const quants = new Map();
@@ -939,13 +1013,8 @@
         mmproj.push({ path: file.path, size });
         continue;
       }
-      // Draft-head sidecars are not model quantizations, and llama-server
-      // only downloads them when asked to
-      if (/^(mtp|dflash|eagle3|dspark)[-_.]/i.test(name)) continue;
-      const stem = name.replace(/\.gguf$/i, "").replace(SHARD_RE, "");
-      let match = stem.match(QUANT_RE);
-      if (!match && parts.length > 1) match = parts[parts.length - 2].match(QUANT_RE);
-      const quant = (match ? match[1] : stem).toUpperCase();
+      const quant = ggufQuant(file.path);
+      if (quant === null) continue;
       if (!quants.has(quant)) quants.set(quant, { quant, size: 0, files: 0 });
       const entry = quants.get(quant);
       entry.size += size;

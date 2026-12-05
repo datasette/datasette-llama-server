@@ -164,3 +164,38 @@ def model_size_on_disk(model_id: str, cache_dir: Path | None = None) -> int | No
             seen.add(real)
             total += size
     return total if found else None
+
+
+PARTIAL_SUFFIX = ".downloadInProgress"
+
+
+def download_blobs(model_id: str, cache_dir: Path | None = None) -> list[dict] | None:
+    """The files in a repository's ``blobs`` directory, for download progress.
+
+    llama-server writes each file to ``blobs/<sha256>.downloadInProgress``
+    and renames it to ``blobs/<sha256>`` when complete. Returns a list of
+    ``{"oid": sha256, "size": bytes on disk, "partial": bool}``, or None
+    when the repository has no cache directory yet. The sha256 is the
+    ``lfs.oid`` Hugging Face reports for the file, so a caller that knows
+    the expected files can work out how much of each has arrived.
+    """
+    repo, _quant = split_model_id(model_id)
+    repo_dir = repo_cache_dir(repo, cache_dir)
+    if repo_dir is None:
+        return None
+    blobs = []
+    try:
+        entries = sorted((repo_dir / "blobs").iterdir())
+    except OSError:
+        return blobs
+    for entry in entries:
+        try:
+            if not entry.is_file():
+                continue
+            size = entry.stat().st_size
+        except OSError:
+            continue
+        partial = entry.name.endswith(PARTIAL_SUFFIX)
+        oid = entry.name[: -len(PARTIAL_SUFFIX)] if partial else entry.name
+        blobs.append({"oid": oid, "size": size, "partial": partial})
+    return blobs

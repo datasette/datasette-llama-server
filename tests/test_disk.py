@@ -5,6 +5,7 @@ import pytest
 
 from datasette_llama_server.disk import (
     disk_info,
+    download_blobs,
     file_matches_quant,
     hf_hub_cache_dir,
     model_size_on_disk,
@@ -167,3 +168,21 @@ def test_model_size_unknown(tmp_path, model_id):
 
 def test_model_size_missing_cache_dir(tmp_path):
     assert model_size_on_disk("org/m-GGUF:Q4_K_M", tmp_path / "nope") is None
+
+
+def test_download_blobs(tmp_path):
+    assert download_blobs("org/Model-GGUF:Q4_K_M", tmp_path) is None
+    blobs = tmp_path / "models--org--Model-GGUF" / "blobs"
+    blobs.mkdir(parents=True)
+    (blobs / "aaa").write_bytes(b"x" * 10)
+    (blobs / "bbb.downloadInProgress").write_bytes(b"x" * 4)
+    (blobs / "subdir").mkdir()
+    assert download_blobs("org/Model-GGUF:Q4_K_M", tmp_path) == [
+        {"oid": "aaa", "size": 10, "partial": False},
+        {"oid": "bbb", "size": 4, "partial": True},
+    ]
+
+
+def test_download_blobs_without_blobs_directory(tmp_path):
+    (tmp_path / "models--org--Model-GGUF").mkdir()
+    assert download_blobs("org/Model-GGUF", tmp_path) == []

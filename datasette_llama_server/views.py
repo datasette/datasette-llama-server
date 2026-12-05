@@ -16,7 +16,7 @@ from datasette import Response
 from datasette.plugins import pm
 
 from . import MANAGE_ACTION
-from .disk import disk_info, hf_hub_cache_dir, model_size_on_disk
+from .disk import disk_info, download_blobs, hf_hub_cache_dir, model_size_on_disk
 from .manager import LlamaServerError, describe_model
 
 AGENT_MODULE = "datasette_agent"
@@ -70,6 +70,15 @@ def _with_size(model: dict, cache_dir) -> dict:
         model["size_source"] = "cache" if model["size"] is not None else None
     else:
         model["size_source"] = "server"
+    if model.get("status") in ("downloading", "incomplete") and not model.get("progress"):
+        # Some llama-server builds report a download with no byte counts,
+        # so give the page what is on disk to work the progress out from
+        blobs = download_blobs(model["id"], cache_dir)
+        if blobs is not None:
+            model["download"] = {
+                "blobs": blobs,
+                "partial_bytes": sum(b["size"] for b in blobs if b["partial"]),
+            }
     return model
 
 
