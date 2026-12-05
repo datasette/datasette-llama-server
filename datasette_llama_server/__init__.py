@@ -31,7 +31,7 @@ def menu_links(datasette, actor):
         return [
             {
                 "href": datasette.urls.path("/-/llama-server"),
-                "label": "Local models (llama-server)",
+                "label": "Local models",
             }
         ]
 
