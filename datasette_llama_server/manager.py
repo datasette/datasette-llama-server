@@ -21,6 +21,9 @@ import secrets
 import shutil
 import signal
 import socket
+import subprocess
+import sys
+import time
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
@@ -28,6 +31,67 @@ from urllib.parse import urlparse
 import httpx2
 
 DEFAULT_ARGS = ["--models-max", "1"]
+
+# Run as ``python -I -S -c WATCHDOG_CODE <pgid> <grace seconds>`` with a pipe
+# on stdin. EOF on stdin means every holder of the write end (Datasette) has
+# gone, however it died: SIGTERM the llama-server process group, wait up to
+# the grace period, then SIGKILL it. A byte on stdin means stand down: exit
+# 0 without signalling anything. Standard library only, so it starts fast.
+WATCHDOG_CODE = """
+import os, signal, sys, time
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+pgid = int(sys.argv[1])
+grace = float(sys.argv[2])
+try:
+    data = os.read(0, 1)
+except OSError:
+    data = b""
+if data:
+    sys.exit(0)
+
+def alive():
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+if not alive():
+    sys.exit(0)
+try:
+    os.killpg(pgid, signal.SIGTERM)
+except (ProcessLookupError, PermissionError):
+    sys.exit(0)
+deadline = time.monotonic() + grace
+while time.monotonic() < deadline and alive():
+    time.sleep(0.05)
+if alive():
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+sys.exit(2)
+"""
+
+
+def spawn_watchdog(pgid: int, grace: float) -> subprocess.Popen:
+    """Start a watchdog for process group ``pgid`` (see ``WATCHDOG_CODE``).
+
+    Its stdin is a pipe whose write end is held by this process only (the
+    pipe is non-inheritable and ``close_fds`` is on), in its own session so
+    signals aimed at Datasette's or llama-server's group do not reach it.
+    """
+    return subprocess.Popen(
+        [sys.executable, "-I", "-S", "-c", WATCHDOG_CODE, str(pgid), f"{grace:g}"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        start_new_session=True,
+    )
 ENABLED_MODELS_TABLE = "llama_server_enabled_models"
 LLM_MODEL_PREFIX = "llama-server/"
 MANAGED = "managed"
@@ -281,6 +345,7 @@ class LlamaServerManager:
         internal_db=None,
         startup_timeout: float = 120.0,
         stop_timeout: float = 10.0,
+        watchdog_grace: float = 10.0,
         refresh_interval: float = 15.0,
         log_lines: int = 500,
     ):
@@ -288,6 +353,7 @@ class LlamaServerManager:
         self.internal_db = internal_db
         self.startup_timeout = startup_timeout
         self.stop_timeout = stop_timeout
+        self.watchdog_grace = watchdog_grace
         self.refresh_interval = refresh_interval
         self.autostart = bool(self.config.get("autostart", False))
         args = self.config.get("args")
@@ -329,6 +395,9 @@ class LlamaServerManager:
         self._start_lock = asyncio.Lock()
         self._stop_requested = False
         self._atexit_registered = False
+        self._watchdog: subprocess.Popen | None = None
+        # Watchdogs left running because their group outlived SIGKILL
+        self._lingering_watchdogs: list[subprocess.Popen] = []
         self.props: dict | None = None
         self.started_at: str | None = None
         self.exit_code: int | None = None
@@ -361,6 +430,13 @@ class LlamaServerManager:
     def pid(self) -> int | None:
         if self._process is not None and self._process.returncode is None:
             return self._process.pid
+        return None
+
+    @property
+    def watchdog_pid(self) -> int | None:
+        """Pid of the watchdog that stops llama-server if Datasette dies, or None."""
+        if self._watchdog is not None and self._watchdog.poll() is None:
+            return self._watchdog.pid
         return None
 
     @property
@@ -402,7 +478,7 @@ class LlamaServerManager:
         ``router`` (True, False, or None when unknown), ``binary_path``,
         ``binary_source``,
         ``autostart``, ``port``, ``pid``, ``base_url``, ``build_info``,
-        ``started_at``, ``exit_code``, ``enabled_models`` (sorted list),
+        ``started_at``, ``exit_code``, ``watchdog_pid``, ``enabled_models`` (sorted list),
         ``models_fetched_at`` and ``log`` (last ``log_lines`` lines).
         The API key is never included.
         """
@@ -420,6 +496,7 @@ class LlamaServerManager:
             "build_info": self.build_info,
             "started_at": self.started_at,
             "exit_code": self.exit_code,
+            "watchdog_pid": self.watchdog_pid,
             "enabled_models": sorted(self._enabled),
             "models_fetched_at": self._models_fetched_at,
             "log": self.log_tail(log_lines),
@@ -500,6 +577,11 @@ class LlamaServerManager:
             return
         self._process = process
         self._pgid = process.pid
+        try:
+            self._watchdog = spawn_watchdog(process.pid, self.watchdog_grace)
+        except OSError as ex:
+            self._watchdog = None
+            self._note(f"could not start watchdog, llama-server will not be stopped if Datasette is killed: {ex}")
         self.started_at = _now()
         if not self._atexit_registered:
             atexit.register(self._atexit_kill)
@@ -509,6 +591,7 @@ class LlamaServerManager:
             healthy = await self._wait_until_healthy(process)
         except asyncio.CancelledError:
             _killpg(process.pid, signal.SIGKILL)
+            self._retire_watchdog_now(process.pid)
             raise
         if self._stop_requested:
             return
@@ -517,11 +600,13 @@ class LlamaServerManager:
                 self.exit_code = process.returncode
                 message = f"llama-server exited during startup with code {process.returncode}"
                 _killpg(process.pid, signal.SIGKILL)
+                await self._retire_watchdog(process.pid)
             else:
                 message = (
                     f"llama-server did not become healthy within {self.startup_timeout:g} seconds"
                 )
                 await self._terminate(process)
+                await self._retire_watchdog(process.pid)
             await self._finish_reader()
             self._fail(message)
             return
@@ -587,8 +672,56 @@ class LlamaServerManager:
         self.exit_code = returncode
         # The router's per-model children share its process group
         _killpg(process.pid, signal.SIGKILL)
+        await self._retire_watchdog(process.pid)
         await self._finish_reader()
         self._fail(f"llama-server exited unexpectedly with code {returncode}")
+
+    async def _retire_watchdog(self, pgid: int, timeout: float = 2.0) -> None:
+        """Stand the watchdog down once group ``pgid`` is gone, and reap it."""
+        if self._watchdog is None:
+            return
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while _group_alive(pgid) and loop.time() < deadline:
+            await asyncio.sleep(0.02)
+        watchdog = self._release_watchdog(pgid)
+        if watchdog is None:
+            return
+        deadline = loop.time() + timeout
+        while watchdog.poll() is None and loop.time() < deadline:
+            await asyncio.sleep(0.01)
+        if watchdog.poll() is None:
+            watchdog.kill()
+            watchdog.wait()
+
+    def _retire_watchdog_now(self, pgid: int) -> None:
+        # Synchronous variant for cancellation paths: brief wait, no reaping
+        # (subprocess reaps finished Popen objects on its own later)
+        deadline = time.monotonic() + 0.5
+        while _group_alive(pgid) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self._release_watchdog(pgid)
+
+    def _release_watchdog(self, pgid: int) -> subprocess.Popen | None:
+        watchdog, self._watchdog = self._watchdog, None
+        if watchdog is None:
+            return None
+        if _group_alive(pgid):
+            # Keep the pipe open: the watchdog will deal with the group if
+            # Datasette dies, and it must not be told to stand down
+            self._note(f"process group {pgid} still alive, leaving its watchdog running")
+            self._lingering_watchdogs.append(watchdog)
+            return None
+        try:
+            watchdog.stdin.write(b"x")
+            watchdog.stdin.flush()
+        except OSError:
+            pass
+        try:
+            watchdog.stdin.close()
+        except OSError:
+            pass
+        return watchdog
 
     async def _terminate(self, process) -> None:
         pgid = process.pid
@@ -631,6 +764,9 @@ class LlamaServerManager:
             self._watch_task = None
         if process.returncode is None or self._pgid is not None:
             await self._terminate(process)
+        # Only now that the group is dead: if Datasette is killed during
+        # _terminate() the watchdog still finishes the job
+        await self._retire_watchdog(process.pid)
         await self._finish_reader()
         self.exit_code = process.returncode
         self._process = None
