@@ -84,7 +84,8 @@ def _with_size(model: dict, cache_dir) -> dict:
 
 
 async def build_status(datasette) -> dict:
-    """Everything the page needs in one JSON document. Never starts the server."""
+    """Everything the page needs in one JSON document. Never starts the
+    server; for an external server it checks whether it is still there."""
     manager = _manager(datasette)
     cache_dir = hf_hub_cache_dir()
     result = {
@@ -100,6 +101,7 @@ async def build_status(datasette) -> dict:
         "models_error": None,
     }
     if manager is not None:
+        await manager.follow_external()
         status = manager.status()
         result.update(status)
         result.setdefault("mode", "managed")
@@ -110,6 +112,9 @@ async def build_status(datasette) -> dict:
                 result["models_loaded"] = True
             except LlamaServerError as ex:
                 result["models_error"] = ex.message
+                # An external server that has gone away becomes "failed"
+                await manager.follow_external(failed=True)
+                result.update(manager.status())
                 models = [manager.describe(record) for record in manager.models_snapshot]
             result["models"] = [_with_size(m, cache_dir) for m in models]
             # describe_models() may have learned whether this is a router

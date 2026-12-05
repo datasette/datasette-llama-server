@@ -470,6 +470,9 @@ class LlamaServerManager:
         self.exit_code: int | None = None
         # Errors logged by each model's latest instance, to explain a failed load
         self._instance_models: dict[str, str] = {}
+        # External mode: how often status requests retry a server that is down
+        self.external_retry_interval = 5.0
+        self._last_probe: float | None = None
         self._load_errors: dict[str, list[str]] = {}
 
         # router model id -> vision flag, mirrored from the internal database
@@ -1208,6 +1211,7 @@ class LlamaServerManager:
         list. Sets the state to ``running`` or ``failed`` and returns
         whether it is running."""
         url = self._external_url
+        self._last_probe = time.monotonic()
         try:
             async with httpx2.AsyncClient(timeout=5.0) as client:
                 response = await client.get(f"{url}/health", headers=self._auth_headers())
@@ -1239,6 +1243,24 @@ class LlamaServerManager:
         self._state = RUNNING
         self._error = None
         return True
+
+    async def follow_external(self, failed: bool = False) -> None:
+        """External mode: bring the state in step with the server, for a
+        status request. ``run()`` only does this with ``autostart``, so
+        without it nothing else notices the server going away or coming
+        back. ``failed=True`` reports that a request to a server thought
+        to be running has just failed. A server that is down is retried
+        at most every ``external_retry_interval`` seconds. Does nothing
+        after ``stop()``."""
+        if self.mode != EXTERNAL or self._external_url is None or self._stop_requested:
+            return
+        if failed and self._state == RUNNING:
+            await self.probe()
+        elif self._state == FAILED and (
+            self._last_probe is None
+            or time.monotonic() - self._last_probe >= self.external_retry_interval
+        ):
+            await self.probe()
 
     def _auth_headers(self) -> dict:
         if self._api_key:

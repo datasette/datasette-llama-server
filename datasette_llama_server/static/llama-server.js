@@ -717,7 +717,13 @@
 
   function announceChanges() {
     if (lastState !== null && lastState !== status.state) {
-      announce("llama-server is now " + STATES[status.state].label.toLowerCase() + ".");
+      announce(
+        status.state === "failed"
+          ? isExternal()
+            ? "Not connected to llama-server."
+            : "llama-server has failed."
+          : "llama-server is now " + STATES[status.state].label.toLowerCase() + "."
+      );
     }
     lastState = status.state;
     const current = new Map();
@@ -900,7 +906,11 @@
           "bad",
           isExternal() ? "Could not connect to llama-server" : "llama-server failed",
           p(s.error || "llama-server stopped unexpectedly."),
-          p("The server log below has the details. Fix the problem, then start it again.")
+          p(
+            isExternal()
+              ? "This page keeps trying to connect."
+              : "The server log below has the details. Fix the problem, then start it again."
+          )
         );
       default:
         return null;

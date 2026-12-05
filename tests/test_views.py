@@ -457,3 +457,50 @@ async def test_status_explains_a_failed_load(datasette_factory, fake_llama_serve
     )
     assert "b12774-171527522" in load_error["hint"]
     assert len(load_error["lines"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_external_status_follows_the_server(datasette_factory, external_llama_server):
+    server = external_llama_server(models=[fake_model(MODEL)])
+    datasette = await make_datasette(
+        datasette_factory, {"base_url": server.base_url}, start=True
+    )
+    manager = datasette._llama_server
+    data = await status(datasette)
+    assert data["state"] == "running"
+    assert [m["id"] for m in data["models"]] == [MODEL]
+
+    # Nothing is probing in the background (autostart is off), so the
+    # status request itself has to notice the server has gone
+    server.stop()
+    data = await status(datasette)
+    assert data["state"] == "failed"
+    assert data["error"].startswith(f"Could not reach llama-server at {server.base_url}")
+    assert data["models"] == []
+    assert data["models_loaded"] is False
+
+    # While it is down, status requests retry no more often than the interval
+    server.start()
+    data = await status(datasette)
+    assert data["state"] == "failed"
+    manager.external_retry_interval = 0
+    data = await status(datasette)
+    assert data["state"] == "running"
+    assert data["error"] is None
+    assert [m["id"] for m in data["models"]] == [MODEL]
+
+
+@pytest.mark.asyncio
+async def test_external_status_does_not_reconnect_after_stop(
+    datasette_factory, external_llama_server
+):
+    server = external_llama_server(models=[fake_model(MODEL)])
+    datasette = await make_datasette(
+        datasette_factory, {"base_url": server.base_url}, start=True
+    )
+    manager = datasette._llama_server
+    manager.external_retry_interval = 0
+    await manager.stop()
+    before = len(server.fake.requests)
+    assert (await status(datasette))["state"] != "running"
+    assert len(server.fake.requests) == before
