@@ -872,13 +872,11 @@
   function renderSearchResults() {
     searchInstalledKey = installedRepos().join("\n");
     const installed = new Set(installedRepos());
-    const showAll = $("ls-show-all").checked;
-    const withTools = searchResults.filter(supportsTools);
-    const shown = showAll ? searchResults : withTools;
-    const hidden = searchResults.length - withTools.length;
-    let summary = shown.length + " model" + (shown.length === 1 ? "" : "s");
-    if (!showAll && hidden) summary += ", " + hidden + " hidden without tool calling support";
-    $("ls-search-status").textContent = searchResults.length ? summary + "." : "No GGUF models found.";
+    // Datasette Agent needs tool calling, so other models are never offered
+    const shown = searchResults.filter(supportsTools);
+    $("ls-search-status").textContent = shown.length
+      ? shown.length + " model" + (shown.length === 1 ? "" : "s") + "."
+      : "No models found.";
 
     const cards = shown.map((result, index) => {
       const gguf = result.gguf || {};
@@ -889,7 +887,6 @@
       if (typeof result.downloads === "number") stats.push(formatCount(result.downloads) + " downloads");
       if (typeof result.likes === "number") stats.push(formatCount(result.likes) + " likes");
       const badges = [];
-      badges.push(supportsTools(result) ? badge("tool calling", "good") : badge("no tool calling support", "warn"));
       if (typeof result.pipeline_tag === "string" && result.pipeline_tag.includes("image")) badges.push(badge("vision"));
       if (installed.has(result.id.toLowerCase())) badges.push(badge("installed"));
       const open = quantChoice && quantChoice.repo === result.id;
@@ -898,7 +895,7 @@
         { class: "ls-card", "aria-labelledby": headingId },
         modelName(result.id, headingId, true),
         stats.length ? el("p", { class: "ls-meta" }, stats.map((s) => el("span", { text: s }))) : null,
-        el("div", { class: "ls-badges" }, badges),
+        badges.length ? el("div", { class: "ls-badges" }, badges) : null,
         result.gated
           ? el("p", {
               class: "ls-callout ls-callout-warn",
@@ -1134,10 +1131,6 @@
     event.preventDefault();
     const query = $("ls-search-q").value.trim();
     if (query) search(query);
-  });
-
-  $("ls-show-all").addEventListener("change", () => {
-    if (searchResults) renderSearchResults();
   });
 
   $("ls-direct-form").addEventListener("submit", (event) => {

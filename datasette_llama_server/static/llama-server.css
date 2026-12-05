@@ -572,20 +572,6 @@
   outline-offset: 0;
   border-color: var(--ls-accent);
 }
-.llama-server .ls-check {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  min-height: 2.5rem;
-  margin-top: 0.35rem;
-  cursor: pointer;
-}
-.llama-server .ls-check input {
-  width: 1.1rem;
-  height: 1.1rem;
-  margin: 0;
-  flex: none;
-}
 .llama-server .ls-search-status {
   font-size: 0.9rem;
   color: var(--ls-muted);
