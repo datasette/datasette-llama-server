@@ -103,6 +103,7 @@ The first prompt after Datasette starts takes longer, because llama-server and t
 - Each time the plugin starts it, llama-server gets a new random API key, passed through the `LLAMA_API_KEY` environment variable so it never appears in the process list. Every request other than the health check needs that key.
 - llama-server's own web UI is disabled (`--no-ui`).
 - The plugin stops llama-server, and the model processes it started, when Datasette shuts down. It never stops llama-server processes it did not start.
+- If Datasette is killed without a chance to shut down (for example with `kill -9`), a small watchdog process notices that Datasette has gone and stops llama-server and its model processes. The watchdog detects this through a pipe that only Datasette holds open, so if some other process forked from Datasette is still running and holding that pipe, llama-server keeps running until that process exits too.
 - The `manage-llama-server` permission lets someone download files of many gigabytes from Hugging Face onto the server's disk and run them. Grant it only to people you would trust with that.
 - The management page's API accepts only JSON POST requests and relies on Datasette's cross-site request protection.
 
