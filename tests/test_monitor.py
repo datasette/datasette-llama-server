@@ -645,10 +645,10 @@ async def test_shutdown_ends_idle_task_and_sampler(datasette_factory, fake_llama
 @pytest.mark.parametrize(
     "config,expected_tail",
     [
-        ({}, ["--models-max", "1", "--metrics", "--sleep-idle-seconds", "900"]),
-        ({"sleep_idle_seconds": 0}, ["--models-max", "1", "--metrics"]),
-        ({"sleep_idle_seconds": None}, ["--models-max", "1", "--metrics"]),
-        ({"sleep_idle_seconds": 60}, ["--models-max", "1", "--metrics", "--sleep-idle-seconds", "60"]),
+        ({}, ["--models-max", "2", "--metrics", "--sleep-idle-seconds", "900"]),
+        ({"sleep_idle_seconds": 0}, ["--models-max", "2", "--metrics"]),
+        ({"sleep_idle_seconds": None}, ["--models-max", "2", "--metrics"]),
+        ({"sleep_idle_seconds": 60}, ["--models-max", "2", "--metrics", "--sleep-idle-seconds", "60"]),
         ({"args": ["--metrics"]}, ["--metrics", "--sleep-idle-seconds", "900"]),
         ({"args": ["--sleep-idle-seconds=5"]}, ["--sleep-idle-seconds=5", "--metrics"]),
     ],

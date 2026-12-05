@@ -170,7 +170,7 @@ async def test_start_stop(fake_llama_server):
         argv = launch["argv"]
         assert argv[1:] == [
             "--no-ui", "--host", "127.0.0.1", "--port", str(manager.port),
-            "--models-max", "1", "--metrics", "--sleep-idle-seconds", "900",
+            "--models-max", "2", "--metrics", "--sleep-idle-seconds", "900",
         ]
         assert manager._api_key not in " ".join(argv)
         child_pid = launch["child_pids"][0]
@@ -209,14 +209,14 @@ async def test_stop_escalates_to_sigkill(fake_llama_server):
 async def test_custom_args_and_port(fake_llama_server):
     port = manager_module._free_port()
     manager = LlamaServerManager(
-        fake_llama_server.config(port=port, args=["--models-max", "2", "--sleep-idle-seconds", "60"])
+        fake_llama_server.config(port=port, args=["--models-max", "3", "--sleep-idle-seconds", "60"])
     )
     try:
         await manager.start()
         assert manager.port == port
         # The user's --sleep-idle-seconds wins and is not repeated
         assert fake_llama_server.launches[0]["argv"][-5:] == [
-            "--models-max", "2", "--sleep-idle-seconds", "60", "--metrics",
+            "--models-max", "3", "--sleep-idle-seconds", "60", "--metrics",
         ]
     finally:
         await manager.stop()

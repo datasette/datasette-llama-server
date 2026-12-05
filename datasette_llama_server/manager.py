@@ -30,7 +30,7 @@ from urllib.parse import urlparse
 
 import httpx2
 
-DEFAULT_ARGS = ["--models-max", "1"]
+DEFAULT_ARGS = ["--models-max", "2"]
 DEFAULT_SLEEP_IDLE_SECONDS = 900
 DEFAULT_STOP_IDLE_SECONDS = 1800
 # A status or monitor request this recent means the management page is open

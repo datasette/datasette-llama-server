@@ -41,7 +41,7 @@ plugins:
   datasette-llama-server:
     path: /opt/homebrew/bin/llama-server
     port: 8091
-    args: ["--models-max", "2"]
+    args: ["--models-max", "1"]
     autostart: false
     sleep_idle_seconds: 900
     stop_idle_seconds: 1800
@@ -49,7 +49,7 @@ plugins:
 
 - `path`: the `llama-server` binary to run. When set, the plugin uses exactly this file and reports an error if it is missing, rather than falling back to other locations.
 - `port`: a fixed port for llama-server to listen on. By default the plugin picks a free port each time it starts the server.
-- `args`: extra command-line arguments for llama-server, as a list. The default is `["--models-max", "1"]`, which keeps at most one model in memory at a time and unloads the least recently used one when another is needed. Setting `args` replaces that default.
+- `args`: extra command-line arguments for llama-server, as a list. The default is `["--models-max", "2"]`, which keeps at most two models in memory at a time and unloads the least recently used one when a third is needed. Setting `args` replaces that default.
 - `autostart`: `true` to start llama-server as soon as Datasette starts. The default is `false`: llama-server starts the first time a prompt is sent to one of its models, or when someone opens the management page. People who only browse data never pay for the extra process.
 - `sleep_idle_seconds`: a model that has not been used for this many seconds is unloaded from memory (llama-server's `--sleep-idle-seconds`) and loads again on the next prompt. The default is `900` (15 minutes). `0` or `null` keeps models loaded. If your `args` already set `--sleep-idle-seconds`, that value is used instead.
 - `stop_idle_seconds`: stop llama-server altogether once it has been idle for this many seconds: no prompt running, nothing downloading or loading, and the management page not open. The next prompt starts it again. The default is `1800` (30 minutes). `0` or `null` keeps it running.
