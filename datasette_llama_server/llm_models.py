@@ -26,13 +26,19 @@ class LlamaServerAsyncChat(AsyncChat):
     manager = None
 
     async def execute(self, prompt, stream, response, conversation=None, key=None):
+        # The finally also runs when a streaming response is abandoned
+        # (the generator is closed) or the task is cancelled
+        self.manager.prompt_started(self.model_name)
         try:
-            connection = await self.manager.connection()
-        except LlamaServerError as ex:
-            raise llm.ModelError(ex.message) from ex
-        _apply(self, connection)
-        async for item in super().execute(prompt, stream, response, conversation, key):
-            yield item
+            try:
+                connection = await self.manager.connection()
+            except LlamaServerError as ex:
+                raise llm.ModelError(ex.message) from ex
+            _apply(self, connection)
+            async for item in super().execute(prompt, stream, response, conversation, key):
+                yield item
+        finally:
+            self.manager.prompt_finished(self.model_name)
 
 
 class LlamaServerChat(Chat):
@@ -68,8 +74,12 @@ class LlamaServerChat(Chat):
             raise llm.ModelError("Timed out waiting for llama-server to start") from ex
 
     def execute(self, prompt, stream, response, conversation=None, key=None):
-        _apply(self, self._connection())
-        yield from super().execute(prompt, stream, response, conversation, key)
+        self.manager.prompt_started(self.model_name)
+        try:
+            _apply(self, self._connection())
+            yield from super().execute(prompt, stream, response, conversation, key)
+        finally:
+            self.manager.prompt_finished(self.model_name)
 
 
 @llm.hookimpl

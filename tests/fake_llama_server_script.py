@@ -125,6 +125,20 @@ def new_download(model_id):
     }
 
 
+METRIC_NAMES = [
+    "prompt_tokens_total",
+    "prompt_seconds_total",
+    "tokens_predicted_total",
+    "tokens_predicted_seconds_total",
+    "n_decode_total",
+    "n_tokens_max",
+    "prompt_tokens_seconds",
+    "predicted_tokens_seconds",
+    "requests_processing",
+    "requests_deferred",
+]
+
+
 class Handler(BaseHTTPRequestHandler):
     def send_json(self, status, data):
         body = json.dumps(data).encode()
@@ -151,7 +165,12 @@ class Handler(BaseHTTPRequestHandler):
         authorization = self.headers.get("Authorization")
         with Locked() as state:
             state.setdefault("requests", []).append(
-                {"method": method, "path": path, "authorization": authorization}
+                {
+                    "method": method,
+                    "path": path,
+                    "query": url.query,
+                    "authorization": authorization,
+                }
             )
             health_status = state.get("health_status", 200)
             single_model = bool(state.get("single_model"))
@@ -162,6 +181,8 @@ class Handler(BaseHTTPRequestHandler):
         if API_KEY and authorization != f"Bearer {API_KEY}":
             return self.error(401, "Invalid API Key", "authentication_error")
         body = self.read_body() if method == "POST" else {}
+        if path in ("/metrics", "/slots") and method == "GET":
+            return self.monitoring(path, parse_qs(url.query), single_model)
         if path == "/props" and method == "GET" and single_model:
             state = read_state()
             return self.send_json(
@@ -251,6 +272,56 @@ class Handler(BaseHTTPRequestHandler):
             return self.chat(body, authorization)
         return self.error(404, "File Not Found", "not_found_error")
 
+    def monitoring(self, path, query, single_model):
+        model_id = (query.get("model") or [None])[0]
+        autoload = (query.get("autoload") or ["true"])[0] != "false"
+        if path == "/metrics" and "--metrics" not in sys.argv:
+            return self.error(
+                501,
+                "This server does not support metrics endpoint. Start it with `--metrics`",
+                "not_supported_error",
+            )
+        with Locked() as state:
+            if single_model:
+                model = state["models"][0] if state["models"] else None
+            else:
+                if not model_id:
+                    return self.error(400, "model name is missing from the request")
+                model = find(state, model_id)
+                if model is None:
+                    return self.error(400, f"model '{model_id}' not found")
+                status = model.get("status", "unloaded")
+                if status == "sleeping" and path == "/slots":
+                    # As in the real router: /slots wakes a sleeping model
+                    model["status"] = "loaded"
+                    state.setdefault("woken", []).append(model_id)
+                elif status not in ("loaded", "sleeping"):
+                    if not autoload:
+                        return self.error(400, "model is not loaded")
+                    model["status"] = "loaded"
+                    state.setdefault("autoloaded", []).append(model_id)
+            key = model["id"] if model else ""
+            if path == "/slots":
+                slots = state.get("slots", {}).get(key) or [
+                    {"id": 0, "n_ctx": 4096, "speculative": False, "is_processing": False}
+                ]
+                return self.send_json(200, slots)
+            metrics = state.setdefault("metrics", {}).setdefault(key, {})
+            values = {name: metrics.get(name, 0) for name in METRIC_NAMES}
+            step = metrics.get("decode_step", 0)
+            metrics["n_decode_total"] = metrics.get("n_decode_total", 0) + step
+        lines = []
+        for name, value in values.items():
+            lines.append(f"# HELP llamacpp:{name} {name}")
+            lines.append(f"# TYPE llamacpp:{name} counter")
+            lines.append(f"llamacpp:{name} {value}")
+        body = ("\n".join(lines) + "\n").encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; version=0.0.4")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def chat(self, body, authorization):
         model_id = body.get("model")
         with Locked() as state:
@@ -261,8 +332,10 @@ class Handler(BaseHTTPRequestHandler):
             if model is not None and not state.get("single_model"):
                 model["status"] = "loaded"
             reply = state.get("chat_reply", "Hello from the fake llama-server")
+            delay = state.get("chat_delay", 0)
         if model is None:
             return self.error(400, f"model '{model_id}' not found")
+        time.sleep(delay)
         usage = {"prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 12}
         base = {"id": "chatcmpl-fake", "created": int(time.time()), "model": model_id}
         if not body.get("stream"):

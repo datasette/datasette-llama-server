@@ -170,7 +170,7 @@ async def test_start_stop(fake_llama_server):
         argv = launch["argv"]
         assert argv[1:] == [
             "--no-ui", "--host", "127.0.0.1", "--port", str(manager.port),
-            "--models-max", "1",
+            "--models-max", "1", "--metrics", "--sleep-idle-seconds", "900",
         ]
         assert manager._api_key not in " ".join(argv)
         child_pid = launch["child_pids"][0]
@@ -214,8 +214,9 @@ async def test_custom_args_and_port(fake_llama_server):
     try:
         await manager.start()
         assert manager.port == port
-        assert fake_llama_server.launches[0]["argv"][-4:] == [
-            "--models-max", "2", "--sleep-idle-seconds", "60",
+        # The user's --sleep-idle-seconds wins and is not repeated
+        assert fake_llama_server.launches[0]["argv"][-5:] == [
+            "--models-max", "2", "--sleep-idle-seconds", "60", "--metrics",
         ]
     finally:
         await manager.stop()

@@ -31,6 +31,12 @@ from urllib.parse import urlparse
 import httpx2
 
 DEFAULT_ARGS = ["--models-max", "1"]
+DEFAULT_SLEEP_IDLE_SECONDS = 900
+DEFAULT_STOP_IDLE_SECONDS = 1800
+# A status or monitor request this recent means the management page is open
+PAGE_OPEN_SECONDS = 60
+# Model statuses that block an idle stop
+BUSY_MODEL_STATUSES = {"downloading", "loading"}
 
 # Run as ``python -I -S -c WATCHDOG_CODE <pgid> <grace seconds>`` with a pipe
 # on stdin. EOF on stdin means every holder of the write end (Datasette) has
@@ -148,6 +154,34 @@ class LlmModelRecord:
     llm_model_id: str
     router_model_id: str
     vision: bool
+
+
+@dataclass
+class ModelActivity:
+    """Prompt accounting for one router model id since the server started."""
+
+    active: int = 0
+    prompts: int = 0
+    # time.monotonic() of the last finished prompt, or None
+    last_activity: float | None = None
+
+
+def _seconds_setting(config: dict, key: str, default):
+    """A duration in seconds from config: missing -> default, 0/null/false -> None."""
+    value = config.get(key, default)
+    if value is None or value is False:
+        return None
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return default
+    if value <= 0:
+        return None
+    return int(value) if value.is_integer() else value
+
+
+def _has_flag(args: list, flag: str) -> bool:
+    return any(str(arg) == flag or str(arg).startswith(flag + "=") for arg in args)
 
 
 @dataclass(frozen=True)
@@ -333,6 +367,11 @@ class LlamaServerManager:
     sent as a Bearer token; ``start()`` / ``run()`` probe the server and
     the state moves between ``running`` and ``failed`` as it comes and goes.
 
+    Config ``sleep_idle_seconds`` (default 900) is passed to a managed
+    llama-server as ``--sleep-idle-seconds``; ``stop_idle_seconds``
+    (default 1800) stops a managed server after that long idle. 0 or null
+    disables either. ``idle_check_interval`` is how often the idle check runs.
+
     ``startup_timeout`` is how long ``start()`` waits for ``/health``;
     ``stop_timeout`` is the grace period between SIGTERM and SIGKILL;
     ``refresh_interval`` is how often ``run()`` refreshes the model list.
@@ -348,6 +387,7 @@ class LlamaServerManager:
         watchdog_grace: float = 10.0,
         refresh_interval: float = 15.0,
         log_lines: int = 500,
+        idle_check_interval: float = 30.0,
     ):
         self.config = dict(config or {})
         self.internal_db = internal_db
@@ -358,6 +398,13 @@ class LlamaServerManager:
         self.autostart = bool(self.config.get("autostart", False))
         args = self.config.get("args")
         self.extra_args = list(DEFAULT_ARGS if args is None else args)
+        self.sleep_idle_seconds = _seconds_setting(
+            self.config, "sleep_idle_seconds", DEFAULT_SLEEP_IDLE_SECONDS
+        )
+        self.stop_idle_seconds = _seconds_setting(
+            self.config, "stop_idle_seconds", DEFAULT_STOP_IDLE_SECONDS
+        )
+        self.idle_check_interval = idle_check_interval
 
         self.mode = EXTERNAL if self.config.get("base_url") is not None else MANAGED
         self._external_url: str | None = None
@@ -411,6 +458,15 @@ class LlamaServerManager:
             self.loop = None
         self._models: list[dict] = []
         self._models_fetched_at: str | None = None
+
+        # Activity tracking for the idle stop and the monitor
+        self._activity: dict[str, ModelActivity] = {}
+        self._active_prompts = 0
+        self._last_activity: float | None = None
+        self._page_seen: float | None = None
+        self._stop_when_idle = False
+        self._idle_task: asyncio.Task | None = None
+        self._idle_wake: asyncio.Event | None = None
 
     # State
 
@@ -508,8 +564,12 @@ class LlamaServerManager:
     # Lifecycle
 
     def command(self) -> list[str]:
-        """The argv used to launch llama-server (never contains the API key)."""
-        return [
+        """The argv used to launch llama-server (never contains the API key).
+
+        Always includes ``--metrics`` and, unless disabled,
+        ``--sleep-idle-seconds``; a flag the configured ``args`` already
+        set is not added again."""
+        command = [
             self.binary_path,
             "--no-ui",
             "--host",
@@ -518,6 +578,13 @@ class LlamaServerManager:
             str(self.port),
             *self.extra_args,
         ]
+        if not _has_flag(self.extra_args, "--metrics"):
+            command.append("--metrics")
+        if self.sleep_idle_seconds is not None and not _has_flag(
+            self.extra_args, "--sleep-idle-seconds"
+        ):
+            command.extend(["--sleep-idle-seconds", str(self.sleep_idle_seconds)])
+        return command
 
     async def start(self) -> dict:
         """Start llama-server and wait until ``/health`` answers.
@@ -557,6 +624,10 @@ class LlamaServerManager:
         self._models = []
         self._models_fetched_at = None
         self._stop_requested = False
+        self._stop_when_idle = False
+        for activity in self._activity.values():
+            activity.prompts = 0
+            activity.last_activity = None
         self.port = int(self.config["port"]) if self.config.get("port") else _free_port()
         self._api_key = secrets.token_urlsafe(32)
         env = dict(os.environ)
@@ -613,8 +684,13 @@ class LlamaServerManager:
         self._state = RUNNING
         self._note(f"running on port {self.port} (pid {process.pid})")
         self._watch_task = asyncio.create_task(self._watch(process))
+        self.note_activity()
+        self._idle_wake = asyncio.Event()
+        self._idle_task = asyncio.create_task(self._idle_loop(process))
 
     def _fail(self, message: str) -> None:
+        self._cancel_idle_task()
+        self._stop_when_idle = False
         if self._process is not None and self._process.returncode is not None:
             self._pgid = None
         self._state = FAILED
@@ -748,6 +824,9 @@ class LlamaServerManager:
         after ``stop_timeout`` seconds. Idempotent. Returns ``status()``."""
         process = self._process
         self._stop_requested = True
+        monitor = getattr(self, "_monitor", None)
+        if monitor is not None:
+            monitor.stop()
         if self.mode == EXTERNAL:
             # Never touch an external process: just stop using it
             if self._state == RUNNING:
@@ -759,6 +838,8 @@ class LlamaServerManager:
             return self.status()
         previous = self._state
         self._state = STOPPING
+        self._stop_when_idle = False
+        self._cancel_idle_task()
         if self._watch_task is not None:
             self._watch_task.cancel()
             self._watch_task = None
@@ -782,6 +863,157 @@ class LlamaServerManager:
         self._state = FAILED if previous == FAILED else STOPPED
         return self.status()
 
+    # Activity and the idle stop
+
+    def note_activity(self) -> None:
+        """Record activity that postpones the idle stop (a management action)."""
+        self._last_activity = time.monotonic()
+
+    def note_page_open(self) -> None:
+        """The management page asked for status or monitoring data."""
+        self._page_seen = time.monotonic()
+
+    def prompt_started(self, router_model_id: str) -> None:
+        """Called by the model classes as a prompt starts. Never raises."""
+        try:
+            activity = self._activity.setdefault(router_model_id, ModelActivity())
+            activity.active += 1
+            self._active_prompts += 1
+        except Exception:
+            pass
+
+    def prompt_finished(self, router_model_id: str) -> None:
+        """Called when a prompt ends, however it ends. Never raises."""
+        try:
+            now = time.monotonic()
+            activity = self._activity.setdefault(router_model_id, ModelActivity())
+            activity.active = max(0, activity.active - 1)
+            activity.prompts += 1
+            activity.last_activity = now
+            self._active_prompts = max(0, self._active_prompts - 1)
+            self._last_activity = now
+            if self._stop_when_idle:
+                self._wake_idle_check()
+        except Exception:
+            pass
+
+    def model_activity(self, router_model_id: str) -> ModelActivity | None:
+        return self._activity.get(router_model_id)
+
+    @property
+    def active_prompts(self) -> int:
+        return self._active_prompts
+
+    @property
+    def stop_when_idle(self) -> bool:
+        return self._stop_when_idle
+
+    def set_stop_when_idle(self, enabled: bool) -> dict:
+        """Set or clear the one-shot "stop as soon as idle" flag.
+
+        Raises ``LlamaServerError`` unless this is a running managed server.
+        Returns ``idle_settings()``. The flag clears itself when the server
+        stops or starts.
+        """
+        if self.mode == EXTERNAL:
+            raise LlamaServerError("An external llama-server is not stopped by this plugin")
+        if self._state != RUNNING:
+            raise LlamaServerError(f"llama-server is not running (state: {self._state})")
+        self._stop_when_idle = bool(enabled)
+        self.note_activity()
+        if enabled:
+            self._wake_idle_check()
+        return self.idle_settings()
+
+    def stops_in_seconds(self) -> float | None:
+        """Seconds until the idle stop would fire if nothing else happens,
+        or None when it is disabled or not applicable."""
+        if self.mode != MANAGED or self._state != RUNNING:
+            return None
+        if self._active_prompts:
+            return None
+        if self._stop_when_idle:
+            return 0
+        if self.stop_idle_seconds is None:
+            return None
+        now = time.monotonic()
+        fire_at = (self._last_activity or now) + self.stop_idle_seconds
+        if self._page_seen is not None:
+            fire_at = max(fire_at, self._page_seen + PAGE_OPEN_SECONDS)
+        return max(0, round(fire_at - now))
+
+    def idle_settings(self) -> dict:
+        """``sleep_idle_seconds``, ``stop_idle_seconds``, ``stop_when_idle``,
+        ``stops_in_seconds``. The idle settings are None in external mode."""
+        external = self.mode == EXTERNAL
+        return {
+            "sleep_idle_seconds": None if external else self.sleep_idle_seconds,
+            "stop_idle_seconds": None if external else self.stop_idle_seconds,
+            "stop_when_idle": self._stop_when_idle,
+            "stops_in_seconds": self.stops_in_seconds(),
+        }
+
+    def _wake_idle_check(self) -> None:
+        event = self._idle_wake
+        if event is None:
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is not None and running is self.loop:
+            event.set()
+        elif self.loop is not None and not self.loop.is_closed():
+            self.loop.call_soon_threadsafe(event.set)
+
+    def _cancel_idle_task(self) -> None:
+        task, self._idle_task = self._idle_task, None
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+
+    async def _idle_loop(self, process) -> None:
+        while self._state == RUNNING and self._process is process:
+            try:
+                await asyncio.wait_for(self._idle_wake.wait(), self.idle_check_interval)
+            except TimeoutError:
+                pass
+            self._idle_wake.clear()
+            if self._state != RUNNING or self._process is not process:
+                return
+            reason = await self._idle_stop_reason()
+            if reason:
+                self._note(f"stopping: {reason}")
+                await self.stop()
+                return
+
+    async def _idle_stop_reason(self) -> str | None:
+        """Why the server should be stopped now, or None to keep it."""
+        if self._active_prompts:
+            return None
+        now = time.monotonic()
+        if not self._stop_when_idle:
+            if self.stop_idle_seconds is None:
+                return None
+            if self._page_seen is not None and now - self._page_seen < PAGE_OPEN_SECONDS:
+                return None
+            if self._last_activity is not None and (
+                now - self._last_activity < self.stop_idle_seconds
+            ):
+                return None
+        try:
+            models = await self.list_models()
+        except LlamaServerError:
+            return None
+        if any(
+            (m.get("status") or {}).get("value") in BUSY_MODEL_STATUSES for m in models
+        ):
+            return None
+        if self._active_prompts:
+            return None
+        if self._stop_when_idle:
+            return "stop when idle was requested"
+        return f"idle for {self.stop_idle_seconds} seconds"
+
     async def restart(self) -> dict:
         """``stop()`` then ``start()``; returns ``status()``."""
         await self.stop()
@@ -797,8 +1029,6 @@ class LlamaServerManager:
         if pgid is None or not _group_alive(pgid):
             return
         _killpg(pgid, signal.SIGTERM)
-        import time
-
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline and _group_alive(pgid):
             time.sleep(0.05)
@@ -940,7 +1170,15 @@ class LlamaServerManager:
     # Router API
 
     async def _request(
-        self, method: str, path: str, *, json=None, params=None, timeout=30.0, _probing=False
+        self,
+        method: str,
+        path: str,
+        *,
+        json=None,
+        params=None,
+        timeout=30.0,
+        _probing=False,
+        text=False,
     ):
         if not _probing and (
             self._state != RUNNING or (self.mode == MANAGED and self._api_key is None)
@@ -958,6 +1196,8 @@ class LlamaServerManager:
                 )
         except httpx2.HTTPError as ex:
             raise LlamaServerError(f"Could not reach llama-server: {ex}") from ex
+        if text and response.status_code < 300:
+            return response.text
         try:
             data = response.json()
         except ValueError:
@@ -1005,22 +1245,26 @@ class LlamaServerManager:
         """``POST /models``: start (or resume) a non-blocking download of
         ``user/repo:quant`` from Hugging Face. Poll ``list_models()`` for progress."""
         self._require_router()
+        self.note_activity()
         return await self._request("POST", "/models", json={"model": model_id})
 
     async def load_model(self, model_id: str) -> dict:
         """``POST /models/load``."""
         self._require_router()
+        self.note_activity()
         return await self._request("POST", "/models/load", json={"model": model_id}, timeout=300)
 
     async def unload_model(self, model_id: str) -> dict:
         """``POST /models/unload``; pauses a download in progress."""
         self._require_router()
+        self.note_activity()
         return await self._request("POST", "/models/unload", json={"model": model_id})
 
     async def delete_model(self, model_id: str) -> dict:
         """``DELETE /models?model=<id>``: remove a cached model or partial download.
         The model is dropped from the snapshot; its enabled flag is kept."""
         self._require_router()
+        self.note_activity()
         result = await self._request("DELETE", "/models", params={"model": model_id})
         self._models = [m for m in self._models if m.get("id") != model_id]
         return result
@@ -1074,6 +1318,7 @@ class LlamaServerManager:
         later ``list_models()`` calls.
         """
         if vision is None:
+            self.note_activity()
             record = self._snapshot_record(model_id)
             if record is not None:
                 vision = model_supports_vision(record)
@@ -1100,6 +1345,7 @@ class LlamaServerManager:
                     await self.enable_model(model_id, vision=vision)
 
     async def disable_model(self, model_id: str) -> None:
+        self.note_activity()
         if self.internal_db is not None:
             await self.ensure_table()
             await self.internal_db.execute_write(

@@ -18,6 +18,7 @@ from datasette.plugins import pm
 from . import MANAGE_ACTION
 from .disk import disk_info, download_blobs, hf_hub_cache_dir, model_size_on_disk
 from .manager import LlamaServerError, describe_model
+from .monitor import get_monitor
 
 AGENT_MODULE = "datasette_agent"
 
@@ -138,6 +139,10 @@ async def api_status(request, datasette):
         return _forbidden()
     if request.method != "GET":
         return _error("Method not allowed", 405)
+    manager = _manager(datasette)
+    if manager is not None:
+        # The page is open: postpone the idle stop
+        manager.note_page_open()
     return Response.json(await build_status(datasette))
 
 
@@ -260,6 +265,38 @@ async def api_restart(request, datasette):
     return await _lifecycle(datasette, manager, "restart")
 
 
+async def api_monitor(request, datasette):
+    """Live readings for the dashboard. Starts sampling, never the server."""
+    if not await _allowed(datasette, request):
+        return _forbidden()
+    if request.method != "GET":
+        return _error("Method not allowed", 405)
+    manager = _manager(datasette)
+    if manager is None:
+        return _error("llama-server manager has not started yet", 503)
+    return Response.json(await get_monitor(manager).snapshot())
+
+
+async def api_stop_when_idle(request, datasette):
+    """Set or clear the one-shot "stop llama-server once idle" flag."""
+    if not await _allowed(datasette, request):
+        return _forbidden()
+    data, error = await _read_json(request)
+    if error:
+        return error
+    enabled = data.get("enabled")
+    if not isinstance(enabled, bool):
+        return _error('"enabled" must be true or false', 400)
+    manager = _manager(datasette)
+    if manager is None:
+        return _error("llama-server manager has not started yet", 503)
+    try:
+        settings = manager.set_stop_when_idle(enabled)
+    except LlamaServerError as ex:
+        return _error(ex.message, 409)
+    return Response.json({"ok": True, "settings": settings})
+
+
 ROUTES = [
     (r"^/-/llama-server$", llama_server_page),
     (r"^/-/llama-server/api/status$", api_status),
@@ -271,4 +308,6 @@ ROUTES = [
     (r"^/-/llama-server/api/delete$", api_delete),
     (r"^/-/llama-server/api/enable$", api_enable),
     (r"^/-/llama-server/api/disable$", api_disable),
+    (r"^/-/llama-server/api/monitor$", api_monitor),
+    (r"^/-/llama-server/api/stop-when-idle$", api_stop_when_idle),
 ]

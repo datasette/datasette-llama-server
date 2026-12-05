@@ -58,12 +58,27 @@ class FakeLlamaServer:
     - ``download_steps``: ``GET /models`` polls a download takes (default 3)
     - ``fail_load``: model ids for which ``/models/load`` fails
     - ``chat_reply``: text returned by ``/v1/chat/completions``
+    - ``chat_delay``: seconds ``/v1/chat/completions`` waits before answering
     - ``build_info``: returned by ``/props`` (default ``fake-b1``)
+    - ``metrics``: ``{model_id: {metric_name: value, "decode_step": n}}``
+      served by ``/metrics`` (missing names are 0; ``n_decode_total``
+      grows by ``decode_step`` after each call). ``/metrics`` answers 501
+      unless the fake was launched with ``--metrics``.
+    - ``slots``: ``{model_id: [slot dicts]}`` served by ``/slots``
+      (default: one idle slot with ``n_ctx`` 4096)
+
+    ``/metrics`` and ``/slots`` behave like the router: they need
+    ``?model=`` (except in ``single_model`` mode), give 400 "model is not
+    loaded" for a model that is not loaded or sleeping when called with
+    ``autoload=false``, and ``/slots`` wakes a sleeping model.
 
     Keys the fake writes: ``launches`` (one dict per process start with
     ``pid``, ``pgid``, ``argv``, ``has_api_key``, ``child_pids``),
-    ``requests`` (``method``, ``path``, ``authorization`` for every request)
-    and ``chat_requests`` (``authorization`` and JSON ``body``).
+    ``requests`` (``method``, ``path``, ``query``, ``authorization`` for
+    every request), ``chat_requests`` (``authorization`` and JSON
+    ``body``), ``woken`` (models ``/slots`` woke from sleeping) and
+    ``autoloaded`` (models a monitoring request without
+    ``autoload=false`` loaded).
 
     API: ``POST /models`` accepts ids shaped ``user/repo:quant`` and starts a
     download progressing over successive ``GET /models`` calls; anything else
@@ -249,7 +264,10 @@ class ExternalServer:
     requests, chat_requests), ``base_url`` is ``http://127.0.0.1:<port>``,
     ``api_key`` the key it requires (or None), ``process`` the Popen."""
 
-    def __init__(self, directory, *, api_key=None, single_model=False, port=None):
+    def __init__(
+        self, directory, *, api_key=None, single_model=False, port=None, args=()
+    ):
+        self.args = list(args)
         self.fake = FakeLlamaServer(directory)
         self.fake.update(single_model=single_model)
         self.api_key = api_key
@@ -263,7 +281,7 @@ class ExternalServer:
         if self.api_key:
             env["LLAMA_API_KEY"] = self.api_key
         self.process = subprocess.Popen(
-            [str(self.fake.path), "--host", "127.0.0.1", "--port", str(self.port)],
+            [str(self.fake.path), "--host", "127.0.0.1", "--port", str(self.port), *self.args],
             env=env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -300,7 +318,7 @@ def external_llama_server(tmp_path):
     not launch (``base_url`` mode).
 
     ``server = external_llama_server(api_key=None, single_model=False,
-    port=None, start=True)`` returns an ``ExternalServer``. Configure
+    port=None, start=True, args=())`` returns an ``ExternalServer``. Configure
     models with ``server.fake.set_models(...)``; use ``start=False`` and
     later ``server.start()`` for a server that appears after Datasette.
     ``single_model=True`` mimics a plain llama-server started with one
@@ -309,12 +327,15 @@ def external_llama_server(tmp_path):
     """
     servers = []
 
-    def launch(*, api_key=None, single_model=False, port=None, start=True, models=()):
+    def launch(
+        *, api_key=None, single_model=False, port=None, start=True, models=(), args=()
+    ):
         server = ExternalServer(
             tmp_path / f"external-{len(servers)}",
             api_key=api_key,
             single_model=single_model,
             port=port,
+            args=args,
         )
         servers.append(server)
         if models:
