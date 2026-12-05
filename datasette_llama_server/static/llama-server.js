@@ -942,6 +942,9 @@
         mmproj.push({ path: file.path, size });
         continue;
       }
+      // Draft-head sidecars are not model quantizations, and llama-server
+      // only downloads them when asked to
+      if (/^(mtp|dflash|eagle3|dspark)[-_.]/i.test(name)) continue;
       const stem = name.replace(/\.gguf$/i, "").replace(SHARD_RE, "");
       let match = stem.match(QUANT_RE);
       if (!match && parts.length > 1) match = parts[parts.length - 2].match(QUANT_RE);
