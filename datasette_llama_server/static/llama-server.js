@@ -25,6 +25,8 @@
   let lastState = null;
   let lastModelStatuses = new Map();
   const toolSupport = new Map();
+  // Repositories Hugging Face lists as taking images
+  const visionRepos = new Set();
   // repo -> Hugging Face file listing, null while loading or unavailable
   const repoFiles = new Map();
   let searchResults = null;
@@ -1190,12 +1192,16 @@
     if (toolSupport.has(repo)) return;
     toolSupport.set(repo, null);
     try {
-      const response = await fetch(HF + "/api/models/" + hfRepoPath(repo) + "?expand[]=gguf");
+      const response = await fetch(
+        HF + "/api/models/" + hfRepoPath(repo) + "?expand[]=gguf&expand[]=pipeline_tag"
+      );
       if (!response.ok) return;
       const data = await response.json();
+      if (data && typeof data.pipeline_tag === "string" && data.pipeline_tag.includes("image")) {
+        visionRepos.add(repo);
+      }
       const template = data && data.gguf && data.gguf.chat_template;
-      if (typeof template !== "string") return;
-      toolSupport.set(repo, template.includes("tools"));
+      if (typeof template === "string") toolSupport.set(repo, template.includes("tools"));
       if (status) withFocus(renderModels);
     } catch (ex) {
       // Best effort: no badge
@@ -1388,7 +1394,12 @@
       const tb = toolBadge(model);
       if (tb) badges.push(tb);
     }
-    if (model.vision) badges.push(badge("vision"));
+    // llama-server only reports vision once the projector file is on disk,
+    // so go by Hugging Face until the download has finished
+    const stillDownloading = model.status === "downloading" || model.status === "incomplete";
+    if (model.vision || (stillDownloading && visionRepos.has(repoOf(model.id)))) {
+      badges.push(badge("vision"));
+    }
 
     let note = null;
     if (model.missing) {
