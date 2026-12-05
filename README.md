@@ -18,16 +18,20 @@ datasette install datasette-llama-server
 
 ### Getting llama-server
 
-This plugin does not include llama-server itself. On macOS the easiest way to get it is Homebrew:
+This plugin does not include llama-server itself. On a Mac with Apple Silicon the easiest way to get it is the [datasette-llama-server-mac](https://github.com/datasette/datasette-llama-server-mac) companion package, which bundles the binary:
+```bash
+datasette install datasette-llama-server-mac
+```
+You can also install llama.cpp yourself, for example with Homebrew:
 ```bash
 brew install llama.cpp
 ```
-Other ways to install llama.cpp are described in [its documentation](https://github.com/ggml-org/llama.cpp#quick-start).
+Other ways to install llama.cpp are described in [its documentation](https://github.com/ggml-org/llama.cpp#quick-start). New models often need a recent llama.cpp: if a model fails to load, the page and the prompt error say why, and an older build is the usual cause.
 
 The plugin looks for the binary in this order:
 
 1. The `path` option in the plugin configuration, if set.
-2. A `datasette-llama-server-mac` companion package that bundles the binary. This package is planned but not available yet.
+2. The `datasette-llama-server-mac` companion package, if it is installed.
 3. `llama-server` on your `PATH`.
 
 If none of those finds it, the management page says so and explains how to fix it.
@@ -103,7 +107,7 @@ The management page has a live dashboard for a running server: generation speed 
 
 Enabled models are registered with [LLM](https://llm.datasette.io/) with ids starting `llama-server/`, for example `llama-server/unsloth/Qwen3.5-4B-GGUF:Q4_K_M`. They appear in Datasette Agent's model picker through [datasette-llm](https://github.com/datasette/datasette-llm), with no extra configuration.
 
-The first prompt after Datasette starts takes longer, because llama-server and then the model have to load. A 4B model takes around half a minute the first time. With the default `--models-max 1`, switching to a different model unloads the previous one.
+The first prompt after Datasette starts takes longer, because llama-server and then the model have to load. A 4B model takes around half a minute the first time. With the default `--models-max 2`, two models can stay loaded; using a third unloads the least recently used one.
 
 ## Security
 
