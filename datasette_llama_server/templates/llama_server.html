@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 
-{% block title %}Local models{% endblock %}
+{% block title %}Local model server{% endblock %}
 
 {% block extra_head %}
 <link rel="stylesheet" href="{{ static('llama-server.css', plugin='datasette-llama-server') }}">
@@ -9,7 +9,7 @@
 {% block content %}
 <div class="llama-server" id="llama-server" data-api-base="{{ api_base }}">
   <header class="ls-page-head">
-    <h1>Local models</h1>
+    <h1>Local model server</h1>
     <p class="ls-lede">Run GGUF models on this machine with llama.cpp's <code>llama-server</code> and make them available to Datasette Agent.</p>
   </header>
 

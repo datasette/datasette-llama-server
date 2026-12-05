@@ -76,7 +76,7 @@ permissions:
     id: alice
 ```
 
-Actors with the permission see a "Local models" link in Datasette's menu. Everyone else gets a 403 from the page and from its JSON API.
+Actors with the permission see a "Local model server" link in Datasette's menu. Everyone else gets a 403 from the page and from its JSON API.
 
 Using a model that has been enabled does not need this permission: that is controlled by Datasette Agent's own permissions.
 
