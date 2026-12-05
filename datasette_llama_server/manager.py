@@ -305,6 +305,11 @@ class LlamaServerManager:
     def build_info(self) -> str | None:
         return (self.props or {}).get("build_info")
 
+    @property
+    def should_run(self) -> bool:
+        """Whether the Datasette background task should call ``run()``."""
+        return self.autostart and self.binary_path is not None
+
     def log_tail(self, lines: int | None = None) -> list[str]:
         """The last ``lines`` lines of llama-server stdout/stderr (all kept lines by default)."""
         log = list(self._log)

@@ -28,7 +28,7 @@ def startup(datasette):
         datasette._llama_server = manager
         set_manager(manager)
         await manager.load_enabled()
-        if manager.autostart and manager.binary_path:
+        if manager.should_run:
 
             async def run_llama_server(datasette):
                 await manager.run()
