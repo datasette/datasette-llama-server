@@ -43,12 +43,16 @@ plugins:
     port: 8091
     args: ["--models-max", "2"]
     autostart: false
+    sleep_idle_seconds: 900
+    stop_idle_seconds: 1800
 ```
 
 - `path`: the `llama-server` binary to run. When set, the plugin uses exactly this file and reports an error if it is missing, rather than falling back to other locations.
 - `port`: a fixed port for llama-server to listen on. By default the plugin picks a free port each time it starts the server.
 - `args`: extra command-line arguments for llama-server, as a list. The default is `["--models-max", "1"]`, which keeps at most one model in memory at a time and unloads the least recently used one when another is needed. Setting `args` replaces that default.
 - `autostart`: `true` to start llama-server as soon as Datasette starts. The default is `false`: llama-server starts the first time a prompt is sent to one of its models, or when someone opens the management page. People who only browse data never pay for the extra process.
+- `sleep_idle_seconds`: a model that has not been used for this many seconds is unloaded from memory (llama-server's `--sleep-idle-seconds`) and loads again on the next prompt. The default is `900` (15 minutes). `0` or `null` keeps models loaded. If your `args` already set `--sleep-idle-seconds`, that value is used instead.
+- `stop_idle_seconds`: stop llama-server altogether once it has been idle for this many seconds: no prompt running, nothing downloading or loading, and the management page not open. The next prompt starts it again. The default is `1800` (30 minutes). `0` or `null` keeps it running.
 - `base_url`: use a llama-server that is already running somewhere else instead of launching one, for example `http://127.0.0.1:8080`. In this mode the plugin never starts or stops a process; it connects to that server. `path`, `port`, `args` and `autostart` are ignored.
 - `api_key`: the API key for the server at `base_url`, if it was started with `--api-key`. Use Datasette's secret handling (`api_key: {"$env": "LLAMA_API_KEY"}`) rather than putting the key in the file.
 
@@ -90,6 +94,10 @@ The page shows:
 - **Free disk space** on the volume that holds the Hugging Face cache. llama-server stores models in the standard Hugging Face hub cache, the same place as other Hugging Face tools: `HF_HUB_CACHE` if set, otherwise `HF_HOME/hub`, otherwise `~/.cache/huggingface/hub`.
 - **Installed models**: every model llama-server can see in that cache, with its status, download progress, size on disk, context length and whether it accepts images. From here you can load and unload models, pause and resume downloads, delete models, and switch each one on or off for Datasette Agent. Deleting a model removes its files from the shared Hugging Face cache, so other tools using that cache lose it too.
 - **Install from Hugging Face**: search Hugging Face for GGUF models, pick a quantization, and install it. Search runs in your browser against Hugging Face's public API. Results are limited to models whose chat template supports tool calls, because Datasette Agent needs tool calling. The page warns you before you start a download that is larger than the free disk space. Gated models need an `HF_TOKEN` environment variable set where Datasette runs. You can also type a model name directly as `user/repo` or `user/repo:QUANT`; without a quantization llama-server picks `Q4_K_M`, or the first file if there is no `Q4_K_M`.
+
+## Monitoring
+
+The management page has a live dashboard for a running server: generation speed in tokens per second over the last five minutes, how many requests are running and waiting, GPU load (on macOS), the memory used by each loaded model, and for each model its context use, prompt count and average speed. A button asks the plugin to stop llama-server as soon as nothing is running or downloading. The readings are only collected while the page is open: sampling starts when the page asks for it and stops about 20 seconds after the page is closed. Collecting them never loads or wakes a model. The plugin starts llama-server with `--metrics` so these readings are available.
 
 ## Using the models with Datasette Agent
 
