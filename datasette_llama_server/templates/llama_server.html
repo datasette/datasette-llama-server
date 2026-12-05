@@ -20,7 +20,13 @@
     <h2 id="ls-server-heading">Server</h2>
     <div class="ls-panel">
       <div id="ls-server-summary" class="ls-server-summary"><p class="ls-muted">Loading status...</p></div>
+      <p id="ls-server-note" class="ls-server-note" hidden></p>
       <div id="ls-server-guidance"></div>
+      <div id="ls-activity" class="ls-activity" role="region" aria-label="Activity" hidden>
+        <div id="ls-tiles" class="ls-tiles"></div>
+        <p id="ls-activity-unavailable" class="ls-server-note" hidden>Monitoring is not available for this server.</p>
+        <div id="ls-charts" class="ls-charts" hidden></div>
+      </div>
       <details id="ls-details" class="ls-more">
         <summary>Server details</summary>
         <dl id="ls-details-list" class="ls-details"></dl>

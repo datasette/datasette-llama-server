@@ -647,7 +647,176 @@
   overflow-wrap: anywhere;
 }
 
+/* Server controls and activity monitoring */
+.llama-server .ls-server-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+.llama-server .ls-armed {
+  font-size: 0.9rem;
+  color: var(--ls-warn);
+  font-weight: bold;
+}
+.llama-server .ls-server-note {
+  margin: 0.4rem 0 0;
+  font-size: 0.875rem;
+  color: var(--ls-muted);
+}
+.llama-server .ls-activity {
+  margin-top: 0.85rem;
+  font-variant-numeric: tabular-nums;
+}
+.llama-server .ls-tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(9.5rem, 1fr));
+  gap: 0.6rem;
+}
+.llama-server .ls-tiles:empty {
+  display: none;
+}
+.llama-server .ls-tile {
+  min-width: 0;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid #e3ecf6;
+  border-radius: 0.4rem;
+  background: #f7fafd;
+}
+.llama-server .ls-tile-label {
+  display: block;
+  font-size: 0.8rem;
+  color: var(--ls-muted);
+}
+.llama-server .ls-tile-value {
+  display: block;
+  font-size: 1.35rem;
+  font-weight: bold;
+  line-height: 1.3;
+}
+.llama-server .ls-tile-unit {
+  font-size: 0.85rem;
+  font-weight: normal;
+  color: var(--ls-muted);
+  margin-left: 0.2rem;
+}
+.llama-server .ls-tile-sub {
+  display: block;
+  font-size: 0.8rem;
+  color: var(--ls-muted);
+}
+.llama-server .ls-tile .ls-meter {
+  margin: 0.35rem 0 0.1rem;
+}
+.llama-server .ls-charts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.6rem;
+  margin-top: 0.6rem;
+}
+.llama-server .ls-chart {
+  margin: 0;
+  min-width: 0;
+  padding: 0.5rem 0.6rem 0.25rem;
+  border: 1px solid #e3ecf6;
+  border-radius: 0.4rem;
+  background: #fff;
+}
+.llama-server .ls-chart-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0 0.75rem;
+  font-size: 0.85rem;
+}
+.llama-server .ls-chart-title {
+  font-weight: bold;
+}
+.llama-server .ls-chart-value {
+  color: var(--ls-muted);
+}
+.llama-server .ls-chart-svg {
+  display: block;
+  width: 100%;
+  height: 8.5rem;
+  margin-top: 0.25rem;
+  overflow: visible;
+}
+.llama-server .ls-chart-svg:focus {
+  outline: none;
+}
+.llama-server .ls-chart-svg:focus-visible {
+  outline: 2px solid var(--ls-accent);
+  outline-offset: 2px;
+  border-radius: 0.2rem;
+}
+.llama-server .ls-chart-svg text {
+  font-size: 10.5px;
+  fill: var(--ls-muted);
+  font-variant-numeric: tabular-nums;
+}
+.llama-server .ls-chart-grid {
+  stroke: #e6ecf3;
+  stroke-width: 1;
+}
+.llama-server .ls-chart-line {
+  fill: none;
+  stroke: var(--ls-accent);
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+.llama-server .ls-chart-dot {
+  fill: var(--ls-accent);
+}
+.llama-server .ls-chart-area {
+  fill: var(--ls-accent);
+  fill-opacity: 0.1;
+  stroke: none;
+}
+.llama-server .ls-chart-cursor {
+  stroke: #8592a3;
+  stroke-width: 1;
+  stroke-dasharray: 2 2;
+}
+.llama-server .ls-chart-marker {
+  fill: #fff;
+  stroke: var(--ls-accent);
+  stroke-width: 2;
+}
+
+/* Per-model usage on model cards */
+.llama-server .ls-usage {
+  margin: 0.6rem 0 0;
+  font-variant-numeric: tabular-nums;
+}
+.llama-server .ls-usage-line {
+  margin: 0 0 0.35rem;
+  font-size: 0.9rem;
+}
+.llama-server .ls-usage-bars {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr));
+  gap: 0.35rem 1rem;
+}
+.llama-server .ls-bar-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0 0.75rem;
+  font-size: 0.85rem;
+}
+.llama-server .ls-bar-label {
+  color: var(--ls-muted);
+}
+.llama-server .ls-usage .ls-meter {
+  margin: 0.25rem 0 0;
+}
+
 @media (max-width: 640px) {
+  .llama-server .ls-charts {
+    grid-template-columns: minmax(0, 1fr);
+  }
   .llama-server .ls-btn,
   .llama-server .ls-input {
     min-height: 2.75rem;

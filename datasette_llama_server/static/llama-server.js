@@ -30,6 +30,12 @@
   let searchResults = null;
   let searchInstalledKey = null;
   let quantChoice = null;
+  // Latest GET monitor response, null when not polling
+  let monitor = null;
+  let monitorTimer = null;
+  let monitorInFlight = false;
+  // The monitor route is missing on older backends: hide the UI for good
+  let monitorMissing = false;
   // The open quantization picker; moved between result cards, never rebuilt by polling
   const picker = document.createElement("div");
   picker.className = "ls-picker";
@@ -115,6 +121,43 @@
     if (hours < 48) return hours + (hours === 1 ? " hour ago" : " hours ago");
     const days = Math.round(hours / 24);
     return days + " days ago";
+  }
+
+  // 90 -> "2 minutes", 7200 -> "2 hours"; qualifier goes before the unit
+  function formatDuration(seconds, qualifier) {
+    const q = qualifier || "";
+    if (seconds < 60) return "less than a minute";
+    const minutes = Math.round(seconds / 60);
+    if (minutes < 120) return minutes + " " + q + (minutes === 1 ? "minute" : "minutes");
+    const hours = Math.round(minutes / 60);
+    if (hours < 48) return hours + " " + q + "hours";
+    return Math.round(hours / 24) + " " + q + "days";
+  }
+
+  // Memory uses binary units, as operating systems report it
+  function memoryParts(bytes, total) {
+    const gib = 1024 ** 3;
+    const value = (n) => (n === 0 ? "0" : n >= 100 * gib ? (n / gib).toFixed(0) : (n / gib).toFixed(1));
+    return [value(bytes), typeof total === "number" && total > 0 ? "of " + value(total) + " GB" : "GB"];
+  }
+
+  function formatMemory(bytes, total) {
+    if (typeof bytes !== "number") return null;
+    return memoryParts(bytes, total).join(" ");
+  }
+
+  function formatRate(value) {
+    if (value === 0) return "0";
+    return value < 10 ? value.toFixed(1) : String(Math.round(value));
+  }
+
+  function meter(fraction, label) {
+    const pct = Math.max(0, Math.min(100, fraction * 100));
+    return el(
+      "div",
+      { class: "ls-meter" + (pct > 90 ? " ls-meter-full" : ""), "aria-hidden": label ? null : "true", role: label ? "img" : null, "aria-label": label || null },
+      el("div", { class: "ls-meter-used", style: "width: " + pct.toFixed(1) + "%" })
+    );
   }
 
   function localTime(iso) {
@@ -227,6 +270,7 @@
         status = await api("status");
         render();
         maybeAutoStart();
+        syncMonitorPolling();
       } catch (ex) {
         showError(ex.message);
       } finally {
@@ -241,10 +285,387 @@
     if (document.hidden) {
       clearTimeout(pollTimer);
       pollTimer = null;
+      syncMonitorPolling();
     } else {
       refresh();
     }
   });
+
+  // Monitoring. Polled separately from status so a slow sample never
+  // delays the model list, and only while someone can see the page: the
+  // backend stops collecting soon after the last request.
+
+  function monitorNow() {
+    return monitor && monitor.available ? monitor.now : null;
+  }
+
+  function shouldPollMonitor() {
+    return !monitorMissing && !document.hidden && status && status.state === "running";
+  }
+
+  function syncMonitorPolling() {
+    if (!shouldPollMonitor()) {
+      clearTimeout(monitorTimer);
+      monitorTimer = null;
+      if (monitor && (!status || status.state !== "running" || monitorMissing)) {
+        monitor = null;
+        renderMonitor();
+      }
+      return;
+    }
+    if (!monitorTimer && !monitorInFlight) pollMonitor();
+  }
+
+  async function pollMonitor() {
+    monitorTimer = null;
+    if (!shouldPollMonitor()) return;
+    monitorInFlight = true;
+    let interval = monitor && monitor.interval;
+    try {
+      const response = await fetch(API + "monitor", {
+        credentials: "same-origin",
+        headers: { Accept: "application/json" },
+      });
+      if (response.status === 404) {
+        monitorMissing = true;
+        monitor = null;
+        renderMonitor();
+        return;
+      }
+      const data = await response.json();
+      if (response.ok && data && data.ok !== false) {
+        monitor = data;
+        interval = data.interval;
+        renderMonitor();
+      }
+    } catch (ex) {
+      // Keep the last reading; the next poll may succeed
+    } finally {
+      monitorInFlight = false;
+      if (shouldPollMonitor()) {
+        const seconds = typeof interval === "number" && interval > 0 ? Math.min(Math.max(interval, 1), 30) : 2;
+        monitorTimer = setTimeout(pollMonitor, seconds * 1000);
+      }
+    }
+  }
+
+  function renderMonitor() {
+    withFocus(() => {
+      if (status) {
+        renderServer();
+        renderModels();
+      }
+      renderActivity();
+    });
+  }
+
+  function tile(label, value, unit, sub, bar) {
+    return el(
+      "div",
+      { class: "ls-tile" },
+      el("span", { class: "ls-tile-label", text: label }),
+      el("span", { class: "ls-tile-value" }, value, unit ? el("span", { class: "ls-tile-unit", text: unit }) : null),
+      bar || null,
+      sub ? el("span", { class: "ls-tile-sub", text: sub }) : null
+    );
+  }
+
+  function renderActivity() {
+    const box = $("ls-activity");
+    const running = status && status.state === "running";
+    if (!running || monitorMissing || !monitor) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    const now = monitorNow() || {};
+    const system = monitor.system || {};
+    const tiles = [];
+    if (typeof now.tokens_per_second === "number") {
+      const peak = monitor.peak_tokens_per_second;
+      tiles.push(
+        tile(
+          "Generating now",
+          formatRate(now.tokens_per_second),
+          "tok/s",
+          typeof peak === "number" && peak > 0 ? "peak " + formatRate(peak) + " since start" : null
+        )
+      );
+    }
+    if (typeof now.gpu_percent === "number" && system.gpu_available !== false) {
+      const pct = Math.round(now.gpu_percent);
+      tiles.push(tile("GPU", String(pct), "%", null, meter(pct / 100)));
+    }
+    if (typeof now.memory_bytes === "number") {
+      const total = system.memory_total_bytes;
+      const [amount, unit] = memoryParts(now.memory_bytes, total);
+      tiles.push(
+        tile(
+          "Model memory",
+          amount,
+          unit,
+          null,
+          typeof total === "number" && total > 0 ? meter(now.memory_bytes / total) : null
+        )
+      );
+    }
+    if (typeof now.running === "number" || typeof now.waiting === "number") {
+      const runningCount = now.running || 0;
+      const waiting = now.waiting || 0;
+      const waitingText = waiting ? waiting + " waiting in queue" : null;
+      if (runningCount) tiles.push(tile("Prompts", runningCount + " running", null, waitingText));
+      else if (waiting) tiles.push(tile("Prompts", "None running", null, waitingText));
+      else tiles.push(tile("Prompts", "Idle"));
+    }
+    replace($("ls-tiles"), tiles);
+
+    const samples = monitor.available && Array.isArray(monitor.samples) ? monitor.samples : [];
+    const hasTokens = samples.some((x) => typeof x.tokens_per_second === "number");
+    const hasGpu = system.gpu_available !== false && samples.some((x) => typeof x.gpu_percent === "number");
+    const chartsBox = $("ls-charts");
+    if (hasTokens || hasGpu) {
+      if (!charts) {
+        charts = {
+          tokens: makeChart({
+            title: "Tokens per second",
+            key: "tokens_per_second",
+            format: (v) => formatRate(v) + " tok/s",
+            spoken: (v) => formatRate(v) + " tokens per second",
+          }),
+          gpu: makeChart({
+            title: "GPU utilisation",
+            key: "gpu_percent",
+            format: (v) => Math.round(v) + "%",
+            spoken: (v) => Math.round(v) + " percent",
+            fixedMax: 100,
+            area: true,
+          }),
+        };
+        chartsBox.append(charts.tokens.figure, charts.gpu.figure);
+      }
+      charts.tokens.figure.hidden = !hasTokens;
+      charts.gpu.figure.hidden = !hasGpu;
+      chartsBox.hidden = false;
+      if (hasTokens) charts.tokens.update(samples, monitor.interval);
+      if (hasGpu) charts.gpu.update(samples, monitor.interval);
+    } else {
+      chartsBox.hidden = true;
+    }
+    $("ls-activity-unavailable").hidden = Boolean(tiles.length || hasTokens || hasGpu);
+  }
+
+  // Charts: inline SVG, redrawn in place on every poll with no transitions
+
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const WINDOW_SECONDS = 300;
+  const CHART_HEIGHT = 136;
+  let charts = null;
+
+  function svg(tag, attrs, text) {
+    const node = document.createElementNS(SVG_NS, tag);
+    for (const [key, value] of Object.entries(attrs || {})) {
+      if (value !== null && value !== undefined) node.setAttribute(key, String(value));
+    }
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function niceStep(raw) {
+    const power = Math.pow(10, Math.floor(Math.log10(raw)));
+    const n = raw / power;
+    return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10) * power;
+  }
+
+  function makeChart(options) {
+    const value = el("span", { class: "ls-chart-value" });
+    const canvas = svg("svg", { class: "ls-chart-svg", role: "img", tabindex: "0", height: CHART_HEIGHT });
+    const figure = el(
+      "figure",
+      { class: "ls-chart" },
+      el("figcaption", { class: "ls-chart-head" }, el("span", { class: "ls-chart-title", text: options.title }), value),
+      canvas
+    );
+    const chart = { figure, canvas, value, points: [], samples: [], interval: 2, hover: null, geometry: null };
+
+    chart.update = (samples, interval) => {
+      chart.samples = samples;
+      chart.interval = typeof interval === "number" && interval > 0 ? interval : 2;
+      draw(chart, options);
+    };
+
+    function hoverAt(clientX) {
+      if (!chart.geometry || !chart.points.length) return;
+      const rect = canvas.getBoundingClientRect();
+      const x = clientX - rect.left;
+      let best = 0;
+      for (let i = 1; i < chart.points.length; i++) {
+        if (Math.abs(chart.points[i].x - x) < Math.abs(chart.points[best].x - x)) best = i;
+      }
+      chart.hover = best;
+      drawCursor(chart, options);
+    }
+    canvas.addEventListener("pointermove", (event) => hoverAt(event.clientX));
+    canvas.addEventListener("pointerdown", (event) => hoverAt(event.clientX));
+    canvas.addEventListener("pointerleave", () => {
+      if (document.activeElement === canvas) return;
+      chart.hover = null;
+      drawCursor(chart, options);
+    });
+    canvas.addEventListener("focus", () => {
+      if (chart.hover === null && chart.points.length) chart.hover = chart.points.length - 1;
+      drawCursor(chart, options);
+    });
+    canvas.addEventListener("blur", () => {
+      chart.hover = null;
+      drawCursor(chart, options);
+    });
+    canvas.addEventListener("keydown", (event) => {
+      if (!chart.points.length) return;
+      const last = chart.points.length - 1;
+      const current = chart.hover === null ? last : chart.hover;
+      const next = { ArrowLeft: current - 1, ArrowRight: current + 1, Home: 0, End: last }[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      chart.hover = Math.max(0, Math.min(last, next));
+      drawCursor(chart, options);
+    });
+    if (window.ResizeObserver) {
+      let lastWidth = 0;
+      new ResizeObserver(() => {
+        const width = Math.round(canvas.getBoundingClientRect().width);
+        if (width && width !== lastWidth) {
+          lastWidth = width;
+          draw(chart, options);
+        }
+      }).observe(canvas);
+    }
+    return chart;
+  }
+
+  function draw(chart, options) {
+    const { canvas, samples } = chart;
+    const width = Math.round(canvas.getBoundingClientRect().width);
+    if (!width) return;
+    const height = CHART_HEIGHT;
+    const left = 34;
+    const right = 8;
+    const top = 8;
+    const bottom = 20;
+    const plotWidth = Math.max(10, width - left - right);
+    const plotHeight = height - top - bottom;
+    const end = samples.length ? samples[samples.length - 1].t : Date.now() / 1000;
+    const start = end - WINDOW_SECONDS;
+    const values = samples
+      .filter((sample) => sample.t >= start && typeof sample[options.key] === "number")
+      .map((sample) => sample[options.key]);
+    const max = values.length ? Math.max(...values) : 0;
+    let ticks;
+    if (options.fixedMax) {
+      ticks = [0, options.fixedMax / 2, options.fixedMax];
+    } else {
+      const step = niceStep(Math.max(max, 9) / 3);
+      ticks = [0, step, step * 2, step * 3];
+    }
+    const yMax = ticks[ticks.length - 1];
+    const xOf = (t) => left + ((t - start) / WINDOW_SECONDS) * plotWidth;
+    const yOf = (v) => top + plotHeight - (Math.min(v, yMax) / yMax) * plotHeight;
+    chart.geometry = { left, top, plotWidth, plotHeight, yOf };
+
+    const nodes = [];
+    for (const tick of ticks) {
+      const y = Math.round(yOf(tick)) + 0.5;
+      nodes.push(svg("line", { class: "ls-chart-grid", x1: left, x2: left + plotWidth, y1: y, y2: y }));
+      nodes.push(svg("text", { x: left - 6, y: y + 3.5, "text-anchor": "end" }, String(tick)));
+    }
+    const minuteStep = plotWidth < 260 ? 2 : 1;
+    for (let minutes = 5; minutes >= 0; minutes -= 1) {
+      if (minutes !== 0 && (5 - minutes) % minuteStep !== 0) continue;
+      const x = xOf(end - minutes * 60);
+      const label = minutes === 0 ? "now" : minutes === 5 ? "-5 min" : "-" + minutes;
+      const anchor = minutes === 5 ? "start" : minutes === 0 ? "end" : "middle";
+      nodes.push(svg("text", { x, y: height - 5, "text-anchor": anchor }, label));
+    }
+
+    // Split into runs at null readings and at gaps in the sampling
+    const maxGap = Math.max(chart.interval * 2.5, 6);
+    const runs = [];
+    let run = [];
+    let previousT = null;
+    chart.points = [];
+    for (const sample of samples) {
+      if (sample.t < start) continue;
+      const v = sample[options.key];
+      const gap = previousT !== null && sample.t - previousT > maxGap;
+      previousT = sample.t;
+      if (typeof v !== "number" || gap) {
+        if (run.length) runs.push(run);
+        run = [];
+      }
+      if (typeof v === "number") {
+        const point = { x: xOf(sample.t), y: yOf(v), v, t: sample.t };
+        run.push(point);
+        chart.points.push(point);
+      }
+    }
+    if (run.length) runs.push(run);
+    const baseline = top + plotHeight;
+    for (const points of runs) {
+      const line = points.map((p, i) => (i ? "L" : "M") + p.x.toFixed(1) + " " + p.y.toFixed(1)).join(" ");
+      if (options.area && points.length > 1) {
+        const first = points[0];
+        const last = points[points.length - 1];
+        nodes.push(
+          svg("path", {
+            class: "ls-chart-area",
+            d: line + " L" + last.x.toFixed(1) + " " + baseline + " L" + first.x.toFixed(1) + " " + baseline + " Z",
+          })
+        );
+      }
+      if (points.length === 1) {
+        nodes.push(svg("circle", { class: "ls-chart-dot", cx: points[0].x, cy: points[0].y, r: 2 }));
+      } else {
+        nodes.push(svg("path", { class: "ls-chart-line", d: line }));
+      }
+    }
+    chart.cursor = svg("g", { "aria-hidden": "true" });
+    nodes.push(chart.cursor);
+    canvas.setAttribute("viewBox", "0 0 " + width + " " + height);
+    canvas.replaceChildren(...nodes);
+
+    const latest = chart.points.length ? chart.points[chart.points.length - 1] : null;
+    const latestSample = samples.length ? samples[samples.length - 1] : null;
+    const latestValue = latestSample && typeof latestSample[options.key] === "number" ? latestSample[options.key] : null;
+    const min = values.length ? Math.min(...values) : null;
+    canvas.setAttribute(
+      "aria-label",
+      options.title + " over the last 5 minutes. " +
+        (latestValue !== null ? "Now " + options.spoken(latestValue) + ". " : "No current reading. ") +
+        (values.length ? "Range " + options.spoken(min) + " to " + options.spoken(max) + "." : "")
+    );
+    chart.latestText = latestValue !== null ? options.format(latestValue) + " now" : latest ? "no current reading" : "";
+    if (chart.hover !== null && chart.hover >= chart.points.length) chart.hover = chart.points.length - 1;
+    drawCursor(chart, options);
+  }
+
+  function drawCursor(chart, options) {
+    const cursor = chart.cursor;
+    if (!cursor) return;
+    const point = chart.hover !== null ? chart.points[chart.hover] : null;
+    if (!point) {
+      cursor.replaceChildren();
+      chart.value.textContent = chart.latestText || "";
+      return;
+    }
+    const g = chart.geometry;
+    cursor.replaceChildren(
+      svg("line", { class: "ls-chart-cursor", x1: point.x, x2: point.x, y1: g.top, y2: g.top + g.plotHeight }),
+      svg("circle", { class: "ls-chart-marker", cx: point.x, cy: point.y, r: 3.5 })
+    );
+    const last = chart.points[chart.points.length - 1];
+    const ago = last.t - point.t;
+    chart.value.textContent =
+      options.format(point.v) + (ago < 1 ? " now" : ago < 60 ? " · " + Math.round(ago) + "s ago" : " · " + formatDuration(ago) + " ago");
+  }
 
   // The page needs a running server to list and install models, so it
   // starts llama-server once when first opened. To require a click
@@ -278,6 +699,7 @@
   function render() {
     withFocus(() => {
       renderServer();
+      renderActivity();
       renderLog();
       renderDisk();
       renderNotes();
@@ -340,11 +762,12 @@
   function renderServer() {
     const s = status;
     const state = STATES[s.state];
+    const working = s.state === "running" && monitorNow() && monitorNow().running > 0;
     const pill = el(
       "span",
       { class: "ls-pill ls-tone-" + state.tone },
       el("span", { class: "ls-dot", "aria-hidden": "true" }),
-      state.label
+      working ? "Working" : state.label
     );
     const facts = [];
     if (isExternal() && s.base_url) facts.push(s.base_url);
@@ -370,9 +793,66 @@
         onclick: restartServer,
       });
     }
-    replace($("ls-server-summary"), pill, line, control);
+    const controls = el("div", { class: "ls-server-controls" }, stopWhenIdleControl(), control);
+    replace($("ls-server-summary"), pill, line, controls.childElementCount ? controls : null);
+    renderServerNote();
     replace($("ls-server-guidance"), guidance(s));
     renderDetails(s);
+  }
+
+  function monitorSettings() {
+    return monitor && monitor.settings ? monitor.settings : null;
+  }
+
+  function stopWhenIdleControl() {
+    const settings = monitorSettings();
+    if (!settings || status.state !== "running" || isExternal()) return null;
+    if (settings.stop_when_idle) {
+      return el(
+        "span",
+        { class: "ls-server-controls" },
+        el("span", { class: "ls-armed", text: "Stopping when idle" }),
+        button("Cancel", {
+          "aria-label": "Cancel stopping when idle",
+          "data-focus-key": "stop-when-idle-cancel",
+          onclick: () => setStopWhenIdle(false),
+        })
+      );
+    }
+    return button("Stop when idle", {
+      "data-focus-key": "stop-when-idle",
+      onclick: () => setStopWhenIdle(true),
+    });
+  }
+
+  function setStopWhenIdle(enabled) {
+    return action(
+      "stop-when-idle",
+      { enabled },
+      enabled
+        ? "llama-server will stop once nothing is running or waiting."
+        : "llama-server will keep running."
+    ).then((result) => {
+      if (result && result.settings && monitor) {
+        monitor.settings = result.settings;
+        withFocus(renderServer);
+      }
+    });
+  }
+
+  function renderServerNote() {
+    const note = $("ls-server-note");
+    const settings = monitorSettings();
+    let text = null;
+    if (settings && status.state === "running" && !isExternal() && typeof settings.stops_in_seconds === "number") {
+      const when = "in " + formatDuration(settings.stops_in_seconds);
+      text =
+        typeof settings.stop_idle_seconds === "number" && !settings.stop_when_idle
+          ? "Stops itself after " + formatDuration(settings.stop_idle_seconds, "idle ") + " (" + when + ")"
+          : "Stops itself " + when;
+    }
+    note.textContent = text || "";
+    note.hidden = !text;
   }
 
   function guidance(s) {
@@ -552,6 +1032,8 @@
     if (model.missing) return ["Missing", "bad"];
     if (model.status === null || model.status === undefined) return ["Status unknown", null];
     if (model.failed && model.status !== "loading") return ["Failed to load", "bad"];
+    const usage = monitor && monitor.models ? monitor.models[model.id] : null;
+    if (usage && usage.status === "sleeping") return ["Sleeping", null];
     return (
       {
         downloading: ["Downloading", "warn"],
@@ -729,6 +1211,7 @@
         );
         break;
       case "loaded":
+      case "sleeping":
         buttons.push(
           make("Unload", "unload", () =>
             action("unload", { model: model.id }, "Unloaded " + model.id + ".")
@@ -736,7 +1219,6 @@
         );
         break;
       case "unloaded":
-      case "sleeping":
         buttons.push(
           make("Load", "load", () => {
             announce("Loading " + model.id + "...");
@@ -795,6 +1277,87 @@
     );
   }
 
+  // Live figures for a model the monitor knows about: one status line,
+  // then memory and context bars
+  function usageBlock(model) {
+    const usage = monitor && monitor.models ? monitor.models[model.id] : null;
+    if (!usage || model.missing) return null;
+    const settings = monitorSettings() || {};
+    const total = monitor.system ? monitor.system.memory_total_bytes : null;
+    const sleeping = usage.status === "sleeping" || model.status === "sleeping";
+    const parts = [];
+    if (usage.busy) {
+      parts.push("Generating");
+    } else if (sleeping) {
+      parts.push("Memory released, wakes on the next prompt");
+    } else if (typeof usage.idle_seconds === "number") {
+      parts.push("Idle for " + formatDuration(usage.idle_seconds));
+      if (typeof settings.sleep_idle_seconds === "number" && model.status === "loaded") {
+        parts.push("unloads after " + formatDuration(settings.sleep_idle_seconds, "idle "));
+      }
+    } else if (model.status === "loaded") {
+      parts.push("Not used since llama-server started");
+    }
+    if (typeof usage.prompts === "number" && usage.prompts > 0) {
+      parts.push(usage.prompts.toLocaleString() + (usage.prompts === 1 ? " prompt" : " prompts"));
+    }
+    if (typeof usage.average_tokens_per_second === "number") {
+      parts.push("average " + formatRate(usage.average_tokens_per_second) + " tok/s");
+    }
+
+    const bars = [];
+    if (typeof usage.memory_bytes === "number" && usage.memory_bytes > 0) {
+      const text = formatMemory(usage.memory_bytes, total);
+      bars.push(
+        el(
+          "div",
+          {},
+          el(
+            "div",
+            { class: "ls-bar-head" },
+            el("span", { class: "ls-bar-label", text: "Memory" }),
+            el("span", { text })
+          ),
+          typeof total === "number" && total > 0 ? meter(usage.memory_bytes / total) : null
+        )
+      );
+    }
+    const size = usage.context_size;
+    let contextLabel = null;
+    let contextValue = null;
+    if (typeof size === "number" && size > 0) {
+      if (usage.busy && typeof usage.context_used === "number") {
+        contextLabel = "Context in use";
+        contextValue = usage.context_used;
+      } else if (typeof usage.context_peak === "number") {
+        contextLabel = "Largest prompt so far";
+        contextValue = usage.context_peak;
+      }
+    }
+    if (contextLabel) {
+      bars.push(
+        el(
+          "div",
+          {},
+          el(
+            "div",
+            { class: "ls-bar-head" },
+            el("span", { class: "ls-bar-label", text: contextLabel }),
+            el("span", { text: contextValue.toLocaleString() + " of " + size.toLocaleString() })
+          ),
+          meter(contextValue / size)
+        )
+      );
+    }
+    if (!parts.length && !bars.length) return null;
+    return el(
+      "div",
+      { class: "ls-usage" },
+      parts.length ? el("p", { class: "ls-usage-line", text: parts.join(" \u00B7 ") }) : null,
+      bars.length ? el("div", { class: "ls-usage-bars" }, bars) : null
+    );
+  }
+
   function modelCard(model, index) {
     const headingId = "ls-model-" + index;
     const [label, tone] = modelStatus(model);
@@ -838,6 +1401,7 @@
       modelName(model.id, headingId, false),
       el("p", { class: "ls-meta" }, meta),
       el("div", { class: "ls-badges" }, badges),
+      usageBlock(model),
       progressBlock(model),
       note,
       el("p", { class: "ls-llm-id", text: "llama-server/" + model.id }),
