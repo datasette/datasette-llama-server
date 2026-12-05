@@ -1255,6 +1255,33 @@
     }
   }
 
+  function loadFailureNote(model) {
+    const failure = model.load_error;
+    if (!failure) {
+      return el("p", {
+        class: "ls-card-note ls-status-bad",
+        text:
+          "The last load failed" +
+          (model.exit_code !== null && model.exit_code !== undefined ? " (exit code " + model.exit_code + ")" : "") +
+          ". The server log has details.",
+      });
+    }
+    return el(
+      "div",
+      { class: "ls-card-note ls-load-error" },
+      el("p", { class: "ls-status-bad", text: "The last load failed: " + failure.reason }),
+      failure.hint ? el("p", { text: failure.hint }) : null,
+      failure.lines.length > 1
+        ? el(
+            "details",
+            {},
+            el("summary", { text: "llama-server errors" }),
+            el("pre", { class: "ls-load-error-lines", text: failure.lines.join("\n") })
+          )
+        : null
+    );
+  }
+
   function modelButtons(model) {
     if (model.missing || status.state !== "running" || isPlainServer()) return [];
     const make = (label, key, onclick, variant) =>
@@ -1455,13 +1482,7 @@
         text: "llama-server does not list this model. Its files may have been deleted outside this page.",
       });
     } else if (model.failed && model.status !== "loading") {
-      note = el("p", {
-        class: "ls-card-note ls-status-bad",
-        text:
-          "The last load failed" +
-          (model.exit_code !== null && model.exit_code !== undefined ? " (exit code " + model.exit_code + ")" : "") +
-          ". The server log has details.",
-      });
+      note = loadFailureNote(model);
     }
 
     const actions = modelButtons(model);

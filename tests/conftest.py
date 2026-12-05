@@ -56,7 +56,8 @@ class FakeLlamaServer:
     - ``ignore_sigterm``: ignore SIGTERM (to test SIGKILL escalation)
     - ``spawn_child``: start a ``sleep`` child in the same process group
     - ``download_steps``: ``GET /models`` polls a download takes (default 3)
-    - ``fail_load``: model ids for which ``/models/load`` fails
+    - ``fail_load``: model ids for which ``/models/load`` and chat requests fail
+    - ``fail_load_errors``: the error lines the failing model instance logs
     - ``chat_reply``: text returned by ``/v1/chat/completions``
     - ``chat_delay``: seconds ``/v1/chat/completions`` waits before answering
     - ``build_info``: returned by ``/props`` (default ``fake-b1``)

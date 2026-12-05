@@ -139,6 +139,25 @@ METRIC_NAMES = [
 ]
 
 
+# What a real model instance logs when the build is too old for the model
+FAIL_LOAD_ERRORS = [
+    "llama_model_load: error loading model: error loading model vocabulary: "
+    "unknown pre-tokenizer type: 'qwen4'",
+    "llama_model_load_from_file_impl: failed to load model",
+]
+
+
+def log_failed_load(model_id, errors, port=55381):
+    """Log a failed model load the way the real router and its instance do."""
+    lines = [
+        f"0.35.507.386 I srv          load: spawning server instance with name={model_id} on port {port}",
+        f"[{port}] 0.00.000.928 I srv  llama_server: initializing ...",
+        *[f"[{port}] 0.00.657.119 E {error}" for error in errors],
+        f"0.36.296.154 I srv           run: instance name={model_id} exited with status 1",
+    ]
+    print("\n".join(lines), flush=True)
+
+
 class Handler(BaseHTTPRequestHandler):
     def send_json(self, status, data):
         body = json.dumps(data).encode()
@@ -259,6 +278,7 @@ class Handler(BaseHTTPRequestHandler):
                     elif model_id in state.get("fail_load", []):
                         model.update(status="unloaded", failed=True, exit_code=1)
                         failed = True
+                        errors = state.get("fail_load_errors", FAIL_LOAD_ERRORS)
                     else:
                         model["status"] = "loaded"
                         model.pop("failed", None)
@@ -266,6 +286,7 @@ class Handler(BaseHTTPRequestHandler):
             if model is None:
                 return self.error(400, f"model '{model_id}' not found")
             if failed:
+                log_failed_load(model_id, errors)
                 return self.error(500, f"failed to load model '{model_id}'", "server_error")
             return self.send_json(200, {"success": True})
         if path == "/v1/chat/completions" and method == "POST":
@@ -329,12 +350,19 @@ class Handler(BaseHTTPRequestHandler):
                 {"authorization": authorization, "body": body}
             )
             model = find(state, model_id)
-            if model is not None and not state.get("single_model"):
+            failed = model is not None and model_id in state.get("fail_load", [])
+            if failed:
+                model.update(status="unloaded", failed=True, exit_code=1)
+                errors = state.get("fail_load_errors", FAIL_LOAD_ERRORS)
+            elif model is not None and not state.get("single_model"):
                 model["status"] = "loaded"
             reply = state.get("chat_reply", "Hello from the fake llama-server")
             delay = state.get("chat_delay", 0)
         if model is None:
             return self.error(400, f"model '{model_id}' not found")
+        if failed:
+            log_failed_load(model_id, errors)
+            return self.error(500, f"model name={model_id} failed to load", "server_error")
         time.sleep(delay)
         usage = {"prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 12}
         base = {"id": "chatcmpl-fake", "created": int(time.time()), "model": model_id}

@@ -17,6 +17,7 @@ import collections
 import datetime
 import importlib
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -206,12 +207,31 @@ def model_supports_vision(record: dict) -> bool:
     return "image" in modalities
 
 
+# The router announcing a model instance, and an error line from one.
+# Instance output is prefixed with the port the instance listens on.
+INSTANCE_SPAWN_RE = re.compile(r"spawning server instance with name=(.+) on port (\d+)\s*$")
+INSTANCE_ERROR_RE = re.compile(r"^\[(\d+)\]\s+\S+\s+E\s+(.*)$")
+LOG_FUNCTION_PREFIX_RE = re.compile(r"^(?:\w+\s+)?[\w()]+:\s+")
+TOO_OLD_RE = re.compile(r"unknown (?:model architecture|pre-tokenizer type|tokenizer)", re.I)
+MAX_LOAD_ERROR_LINES = 20
+
+
+def load_failure_reason(lines: list[str]) -> str:
+    """The first error a model instance logged, without the logging noise."""
+    reason = LOG_FUNCTION_PREFIX_RE.sub("", lines[0], count=1)
+    prefix = "error loading model: "
+    while reason.startswith(prefix):
+        reason = reason[len(prefix):]
+    return reason.strip()
+
+
 def describe_model(record: dict, enabled: bool = False) -> dict:
     """Flatten one entry from the router's ``GET /models`` list for display.
 
     Returns a dict with ``id``, ``llm_model_id``, ``status`` (the router's
     ``status.value``: unloaded, loading, loaded, sleeping, downloading or
-    incomplete), ``failed`` and ``exit_code`` (set when a load failed),
+    incomplete), ``failed`` and ``exit_code`` (set when a load failed;
+    ``LlamaServerManager.describe()`` adds ``load_error`` with the reason),
     ``progress`` (``{"done": int, "total": int}`` summed over every file
     being downloaded, or None), ``vision``, ``context_length``, ``size``
     (bytes, or None when unknown), ``can_remove``, ``source``, ``enabled``
@@ -448,6 +468,9 @@ class LlamaServerManager:
         self.props: dict | None = None
         self.started_at: str | None = None
         self.exit_code: int | None = None
+        # Errors logged by each model's latest instance, to explain a failed load
+        self._instance_models: dict[str, str] = {}
+        self._load_errors: dict[str, list[str]] = {}
 
         # router model id -> vision flag, mirrored from the internal database
         self._enabled: dict[str, bool] = {}
@@ -561,6 +584,65 @@ class LlamaServerManager:
     def _note(self, message: str) -> None:
         self._log.append(f"[datasette-llama-server] {message}")
 
+    def _append_log(self, line: str) -> None:
+        self._log.append(line)
+        spawned = INSTANCE_SPAWN_RE.search(line)
+        if spawned:
+            model_id, port = spawned.groups()
+            for old_port, old_model in list(self._instance_models.items()):
+                if old_model == model_id:
+                    del self._instance_models[old_port]
+            self._instance_models[port] = model_id
+            self._load_errors.pop(model_id, None)
+            return
+        error = INSTANCE_ERROR_RE.match(line)
+        if error:
+            model_id = self._instance_models.get(error.group(1))
+            if model_id is not None:
+                errors = self._load_errors.setdefault(model_id, [])
+                if len(errors) < MAX_LOAD_ERROR_LINES:
+                    errors.append(error.group(2))
+
+    def load_failure(self, model_id: str) -> dict | None:
+        """Why the latest load of ``model_id`` failed, from the errors its
+        instance logged: ``reason``, ``hint`` (advice, or None) and
+        ``lines``. None when it logged no errors, which is always the case
+        for an external server, whose log is not ours to read."""
+        lines = self._load_errors.get(model_id)
+        if not lines:
+            return None
+        reason = load_failure_reason(lines)
+        hint = None
+        if TOO_OLD_RE.search(reason):
+            build = f" ({self.build_info})" if self.build_info else ""
+            hint = (
+                f"This llama-server{build} is probably too old for this model. "
+                "Update llama-server and try again."
+            )
+        return {"reason": reason, "hint": hint, "lines": list(lines)}
+
+    async def wait_for_load_failure(self, model_id: str, timeout: float = 1.0) -> dict | None:
+        """``load_failure()``, allowing the log reader a moment to catch up
+        with a failure the router has just reported over HTTP."""
+        deadline = time.monotonic() + timeout
+        while True:
+            failure = self.load_failure(model_id)
+            if failure is not None or not self.reads_log or time.monotonic() >= deadline:
+                return failure
+            await asyncio.sleep(0.02)
+
+    @property
+    def reads_log(self) -> bool:
+        """Whether llama-server's output is being captured (managed mode, running)."""
+        return self._reader_task is not None and not self._reader_task.done()
+
+    def describe(self, record: dict) -> dict:
+        """``describe_model()`` plus ``load_error``: ``load_failure()`` for
+        a model whose load failed, otherwise None."""
+        model = describe_model(record, record.get("id") in self._enabled)
+        model["load_error"] = self.load_failure(model["id"]) if model["failed"] else None
+        return model
+
     # Lifecycle
 
     def command(self) -> list[str]:
@@ -623,6 +705,8 @@ class LlamaServerManager:
         self.router = None
         self._models = []
         self._models_fetched_at = None
+        self._instance_models.clear()
+        self._load_errors.clear()
         self._stop_requested = False
         self._stop_when_idle = False
         for activity in self._activity.values():
@@ -725,12 +809,12 @@ class LlamaServerManager:
             partial += chunk
             *lines, partial = partial.split(b"\n")
             for line in lines:
-                self._log.append(line.decode("utf-8", "replace").rstrip("\r"))
+                self._append_log(line.decode("utf-8", "replace").rstrip("\r"))
             if len(partial) > 65536:
-                self._log.append(partial.decode("utf-8", "replace"))
+                self._append_log(partial.decode("utf-8", "replace"))
                 partial = b""
         if partial:
-            self._log.append(partial.decode("utf-8", "replace").rstrip("\r"))
+            self._append_log(partial.decode("utf-8", "replace").rstrip("\r"))
 
     async def _finish_reader(self) -> None:
         if self._reader_task is None:
@@ -1235,11 +1319,8 @@ class LlamaServerManager:
         return models
 
     async def describe_models(self) -> list[dict]:
-        """``list_models()`` flattened with ``describe_model()``, including ``enabled``."""
-        return [
-            describe_model(record, record["id"] in self._enabled)
-            for record in await self.list_models()
-        ]
+        """``list_models()`` flattened with ``describe()``, including ``enabled``."""
+        return [self.describe(record) for record in await self.list_models()]
 
     async def install_model(self, model_id: str) -> dict:
         """``POST /models``: start (or resume) a non-blocking download of

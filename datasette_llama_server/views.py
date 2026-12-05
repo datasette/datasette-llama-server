@@ -17,7 +17,7 @@ from datasette.plugins import pm
 
 from . import MANAGE_ACTION
 from .disk import disk_info, download_blobs, hf_hub_cache_dir, model_size_on_disk
-from .manager import LlamaServerError, describe_model
+from .manager import LlamaServerError
 from .monitor import get_monitor
 
 AGENT_MODULE = "datasette_agent"
@@ -110,11 +110,7 @@ async def build_status(datasette) -> dict:
                 result["models_loaded"] = True
             except LlamaServerError as ex:
                 result["models_error"] = ex.message
-                enabled = set(manager.enabled_models)
-                models = [
-                    describe_model(record, record.get("id") in enabled)
-                    for record in manager.models_snapshot
-                ]
+                models = [manager.describe(record) for record in manager.models_snapshot]
             result["models"] = [_with_size(m, cache_dir) for m in models]
             # describe_models() may have learned whether this is a router
             result["router"] = manager.status().get("router", result["router"])

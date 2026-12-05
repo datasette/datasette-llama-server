@@ -278,3 +278,48 @@ async def test_external_single_model_prompt(datasette_factory, external_llama_se
     model = await LLM(datasette).model("llama-server/Qwen4-35B-A3B")
     response = await model.prompt("Hi")
     assert await response.text() == "Hello from the fake llama-server"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_failed_load_explains_why(lazy, fake_llama_server, stream):
+    datasette, manager = lazy
+    fake_llama_server.update(fail_load=[TEXT], build_info="b12774-171527522")
+    await manager.enable_model(TEXT)
+    with pytest.raises(llm.ModelError) as excinfo:
+        await prompt(datasette, stream=stream)
+    assert str(excinfo.value) == (
+        f"{TEXT} failed to load: error loading model vocabulary: "
+        "unknown pre-tokenizer type: 'qwen4'. "
+        "This llama-server (b12774-171527522) is probably too old for this model. "
+        "Update llama-server and try again."
+    )
+    assert manager.model_activity(TEXT).active == 0
+
+
+@pytest.mark.asyncio
+async def test_failed_load_without_logged_errors_keeps_the_original_error(
+    lazy, fake_llama_server
+):
+    datasette, manager = lazy
+    fake_llama_server.update(fail_load=[TEXT], fail_load_errors=[])
+    await manager.enable_model(TEXT)
+    with pytest.raises(Exception) as excinfo:
+        await prompt(datasette)
+    assert not isinstance(excinfo.value, llm.ModelError)
+    assert f"model name={TEXT} failed to load" in str(excinfo.value)
+
+
+@pytest.mark.asyncio
+async def test_sync_model_failed_load_explains_why(lazy, fake_llama_server):
+    datasette, manager = lazy
+    fake_llama_server.update(fail_load=[TEXT])
+    await manager.enable_model(TEXT)
+    model = llm.get_model("llama-server/" + TEXT)
+
+    def run():
+        return model.prompt("Say hi").text()
+
+    with pytest.raises(llm.ModelError) as excinfo:
+        await asyncio.to_thread(run)
+    assert "unknown pre-tokenizer type: 'qwen4'" in str(excinfo.value)

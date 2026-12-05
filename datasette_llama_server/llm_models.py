@@ -8,6 +8,7 @@ executes, and that is also what starts llama-server the first time.
 """
 
 import asyncio
+import time
 
 import llm
 from llm.default_plugins.openai_models import AsyncChat, Chat
@@ -20,6 +21,19 @@ def _apply(model, connection) -> None:
     model.headers = (
         {"Authorization": f"Bearer {connection.api_key}"} if connection.api_key else None
     )
+
+
+def _is_failed_load(ex: Exception) -> bool:
+    # The router only says "model name=<id> failed to load"; the reason is
+    # in the log of the model instance it started
+    return "failed to load" in str(ex)
+
+
+def _failed_load_error(model_name: str, failure: dict) -> llm.ModelError:
+    message = f"{model_name} failed to load: {failure['reason']}."
+    if failure["hint"]:
+        message += " " + failure["hint"]
+    return llm.ModelError(message)
 
 
 class LlamaServerAsyncChat(AsyncChat):
@@ -35,8 +49,16 @@ class LlamaServerAsyncChat(AsyncChat):
             except LlamaServerError as ex:
                 raise llm.ModelError(ex.message) from ex
             _apply(self, connection)
-            async for item in super().execute(prompt, stream, response, conversation, key):
-                yield item
+            try:
+                async for item in super().execute(prompt, stream, response, conversation, key):
+                    yield item
+            except Exception as ex:
+                failure = None
+                if _is_failed_load(ex):
+                    failure = await self.manager.wait_for_load_failure(self.model_name)
+                if failure is None:
+                    raise
+                raise _failed_load_error(self.model_name, failure) from ex
         finally:
             self.manager.prompt_finished(self.model_name)
 
@@ -73,11 +95,26 @@ class LlamaServerChat(Chat):
             future.cancel()
             raise llm.ModelError("Timed out waiting for llama-server to start") from ex
 
+    def _load_failure(self):
+        # The manager's event loop reads the log; give it a moment to catch up
+        deadline = time.monotonic() + 1.0
+        while True:
+            failure = self.manager.load_failure(self.model_name)
+            if failure is not None or not self.manager.reads_log or time.monotonic() >= deadline:
+                return failure
+            time.sleep(0.02)
+
     def execute(self, prompt, stream, response, conversation=None, key=None):
         self.manager.prompt_started(self.model_name)
         try:
             _apply(self, self._connection())
-            yield from super().execute(prompt, stream, response, conversation, key)
+            try:
+                yield from super().execute(prompt, stream, response, conversation, key)
+            except Exception as ex:
+                failure = self._load_failure() if _is_failed_load(ex) else None
+                if failure is None:
+                    raise
+                raise _failed_load_error(self.model_name, failure) from ex
         finally:
             self.manager.prompt_finished(self.model_name)
 

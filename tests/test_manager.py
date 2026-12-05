@@ -604,6 +604,7 @@ async def test_external_single_model(datasette_factory, external_llama_server):
             "source": None,
             "enabled": False,
             "usable": True,
+            "load_error": None,
         }
     ]
     before = len(server.fake.requests)
@@ -699,3 +700,96 @@ async def test_default_without_base_url_launches_own_server(
     assert {r["authorization"] for r in fake_llama_server.requests if r["path"] == "/props"} == {
         f"Bearer {key}" for key in keys
     }
+
+
+QWEN4 = "unsloth/Qwen4-35B-A3B-GGUF:Q4_K_M"
+QWEN4_LOAD_LOG = [
+    f"0.35.507.386 I srv          load: spawning server instance with name={QWEN4} on port 55381",
+    "0.35.507.407 I srv          load: spawning server instance with args:",
+    "[55381] 0.00.000.928 I srv  llama_server: initializing ...",
+    "[55381] 0.00.657.119 E llama_model_load: error loading model: error loading model "
+    "vocabulary: unknown pre-tokenizer type: 'qwen4'",
+    "[55381] 0.00.657.124 E llama_model_load_from_file_impl: failed to load model",
+    f"0.36.296.154 I srv           run: instance name={QWEN4} exited with status 1",
+]
+
+
+def manager_with_log(fake_llama_server, lines):
+    manager = LlamaServerManager(fake_llama_server.config())
+    for line in lines:
+        manager._append_log(line)
+    return manager
+
+
+def test_load_failure_from_log(fake_llama_server):
+    manager = manager_with_log(fake_llama_server, QWEN4_LOAD_LOG)
+    manager.props = {"build_info": "b12774-171527522"}
+    assert manager.log_tail() == QWEN4_LOAD_LOG
+    assert manager.load_failure("other/Model-GGUF:Q4_K_M") is None
+    assert manager.load_failure(QWEN4) == {
+        "reason": "error loading model vocabulary: unknown pre-tokenizer type: 'qwen4'",
+        "hint": (
+            "This llama-server (b12774-171527522) is probably too old for this model. "
+            "Update llama-server and try again."
+        ),
+        "lines": [
+            "llama_model_load: error loading model: error loading model vocabulary: "
+            "unknown pre-tokenizer type: 'qwen4'",
+            "llama_model_load_from_file_impl: failed to load model",
+        ],
+    }
+
+
+def test_load_failure_without_a_known_cause_has_no_hint(fake_llama_server):
+    lines = [
+        "0.01.000.000 I srv          load: spawning server instance with name=a/B-GGUF:Q4 on port 5001",
+        "[5001] 0.00.100.000 E srv    load_model: failed to load model, '/tmp/b.gguf'",
+        # Another instance's errors are not this model's
+        "[5002] 0.00.100.000 E srv    load_model: something else",
+    ]
+    failure = manager_with_log(fake_llama_server, lines).load_failure("a/B-GGUF:Q4")
+    assert failure == {
+        "reason": "failed to load model, '/tmp/b.gguf'",
+        "hint": None,
+        "lines": ["srv    load_model: failed to load model, '/tmp/b.gguf'"],
+    }
+
+
+def test_load_failure_cleared_by_the_next_load(fake_llama_server):
+    manager = manager_with_log(fake_llama_server, QWEN4_LOAD_LOG)
+    manager._append_log(
+        f"0.50.000.000 I srv          load: spawning server instance with name={QWEN4} on port 55390"
+    )
+    assert manager.load_failure(QWEN4) is None
+    # Port 55381 belonged to the previous attempt
+    manager._append_log("[55381] 0.00.700.000 E srv  late: late line")
+    assert manager.load_failure(QWEN4) is None
+
+
+def test_load_failure_keeps_a_bounded_number_of_lines(fake_llama_server):
+    lines = [QWEN4_LOAD_LOG[0]] + [f"[55381] 0.00.1 E srv  x: error {n}" for n in range(100)]
+    failure = manager_with_log(fake_llama_server, lines).load_failure(QWEN4)
+    assert len(failure["lines"]) == 20
+    assert failure["reason"] == "error 0"
+
+
+@pytest.mark.asyncio
+async def test_describe_models_includes_load_error(fake_llama_server):
+    fake_llama_server.set_models(fake_model(QWEN4), fake_model("unsloth/Text-GGUF:Q4_K_M"))
+    fake_llama_server.update(fail_load=[QWEN4])
+    manager = LlamaServerManager(fake_llama_server.config())
+    await manager.start()
+    try:
+        with pytest.raises(LlamaServerError):
+            await manager.load_model(QWEN4)
+        failure = await manager.wait_for_load_failure(QWEN4)
+        assert failure["reason"].endswith("unknown pre-tokenizer type: 'qwen4'")
+        described = {m["id"]: m for m in await manager.describe_models()}
+        assert described[QWEN4]["failed"] is True
+        assert described[QWEN4]["load_error"] == failure
+        assert described["unsloth/Text-GGUF:Q4_K_M"]["load_error"] is None
+        # A restart forgets the old server's failures
+        await manager.restart()
+        assert manager.load_failure(QWEN4) is None
+    finally:
+        await manager.stop()

@@ -441,3 +441,19 @@ async def test_download_without_router_progress_reports_blobs(
         "partial_bytes": 20,
     }
     assert "download" not in model_by_id(data, "org/Other-GGUF:Q4_K_M")
+
+
+@pytest.mark.asyncio
+async def test_status_explains_a_failed_load(datasette_factory, fake_llama_server):
+    fake_llama_server.set_models(MODEL)
+    fake_llama_server.update(fail_load=[MODEL], build_info="b12774-171527522")
+    datasette = await running_datasette(datasette_factory, fake_llama_server)
+    assert model_by_id(await status(datasette), MODEL)["load_error"] is None
+    await post(datasette, "load", {"model": MODEL})
+    await datasette._llama_server.wait_for_load_failure(MODEL)
+    load_error = model_by_id(await status(datasette), MODEL)["load_error"]
+    assert load_error["reason"] == (
+        "error loading model vocabulary: unknown pre-tokenizer type: 'qwen4'"
+    )
+    assert "b12774-171527522" in load_error["hint"]
+    assert len(load_error["lines"]) == 2
