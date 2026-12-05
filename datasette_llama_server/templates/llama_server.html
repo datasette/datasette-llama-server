@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+
+{% block title %}Local models{% endblock %}
+
+{% block extra_head %}
+<link rel="stylesheet" href="{{ static('llama-server.css', plugin='datasette-llama-server') }}">
+{% endblock %}
+
+{% block content %}
+<div class="llama-server" id="llama-server" data-api-base="{{ api_base }}">
+  <h1>Local models</h1>
+  <p>Run GGUF models on this machine with llama.cpp's <code>llama-server</code> and make them available to Datasette Agent.</p>
+
+  <p id="ls-announce" class="ls-announce" role="status" aria-live="polite"></p>
+  <p id="ls-error" class="ls-error" role="alert" hidden></p>
+
+  <section aria-labelledby="ls-server-heading">
+    <h2 id="ls-server-heading">Server</h2>
+    <div id="ls-server"><p>Loading status...</p></div>
+    <details id="ls-log-details">
+      <summary>Server log</summary>
+      <pre id="ls-log" class="ls-log" tabindex="0"></pre>
+    </details>
+  </section>
+
+  <section aria-labelledby="ls-models-heading">
+    <h2 id="ls-models-heading">Installed models</h2>
+    <p id="ls-disk" class="ls-disk"></p>
+    <div id="ls-router-note" class="ls-note" hidden></div>
+    <div id="ls-agent-note" class="ls-note"></div>
+    <div id="ls-models"></div>
+  </section>
+
+  <section id="ls-install-section" aria-labelledby="ls-install-heading">
+    <h2 id="ls-install-heading">Install a model from Hugging Face</h2>
+    <p id="ls-install-unavailable" class="ls-note" hidden></p>
+    <div id="ls-install-body">
+      <p>Datasette Agent needs a model that can call tools, so search results only include models whose chat template supports tool calls.</p>
+      <form id="ls-search-form" class="ls-form" role="search">
+        <label for="ls-search-q">Search GGUF models</label>
+        <input type="search" id="ls-search-q" name="q" placeholder="qwen, gemma, llama..." autocomplete="off">
+        <button type="submit">Search</button>
+        <label class="ls-checkbox"><input type="checkbox" id="ls-show-all"> Show models without tool calling support</label>
+      </form>
+      <p id="ls-search-status" class="ls-muted" aria-live="polite"></p>
+      <div id="ls-search-results"></div>
+      <div id="ls-quant-picker" class="ls-quant-picker" hidden></div>
+
+      <form id="ls-direct-form" class="ls-form">
+        <label for="ls-direct">Or install by name</label>
+        <input type="text" id="ls-direct" placeholder="user/repo or user/repo:Q4_K_M" autocomplete="off" spellcheck="false" aria-describedby="ls-direct-help">
+        <button type="submit">Install</button>
+      </form>
+      <p id="ls-direct-help" class="ls-muted">Without a quantization llama-server picks <code>Q4_K_M</code>, or the first file in the repository if there is no <code>Q4_K_M</code>.</p>
+    </div>
+  </section>
+</div>
+<script src="{{ static('llama-server.js', plugin='datasette-llama-server') }}"></script>
+{% endblock %}

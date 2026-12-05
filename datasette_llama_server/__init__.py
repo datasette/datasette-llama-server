@@ -16,6 +16,28 @@ def register_actions():
     ]
 
 
+@hookimpl
+def register_routes():
+    from .views import ROUTES
+
+    return ROUTES
+
+
+@hookimpl
+def menu_links(datasette, actor):
+    async def inner():
+        if not await datasette.allowed(action=MANAGE_ACTION, actor=actor):
+            return []
+        return [
+            {
+                "href": datasette.urls.path("/-/llama-server"),
+                "label": "Local models (llama-server)",
+            }
+        ]
+
+    return inner
+
+
 def get_datasette_manager(datasette):
     """The ``LlamaServerManager`` for this Datasette instance, or None before startup."""
     return getattr(datasette, "_llama_server", None)
