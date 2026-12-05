@@ -35,6 +35,9 @@ CI = "https://github.com/datasette/datasette-llama-server/actions"
 [project.entry-points.datasette]
 llama_server = "datasette_llama_server"
 
+[project.entry-points.llm]
+llama_server = "datasette_llama_server.llm_models"
+
 [tool.setuptools.packages.find]
 include = ["datasette_llama_server*"]
 
