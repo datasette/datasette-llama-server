@@ -14,6 +14,7 @@ import json
 
 from datasette import Response
 from datasette.plugins import pm
+from datasette_llm import MANAGE_ACTION as LLM_MANAGE_ACTION
 
 from . import MANAGE_ACTION
 from .disk import disk_info, download_blobs, hf_hub_cache_dir, model_size_on_disk
@@ -65,15 +66,9 @@ def _agent_info(datasette) -> dict:
 
 
 async def _llm_info(datasette, actor) -> dict:
-    """Link to datasette-llm's Manage LLMs page, for actors who can open it.
-    datasette-llm is optional, and older releases have no such page."""
-    try:
-        import datasette_llm
-    except ImportError:
-        return {"url": None}
-    action = getattr(datasette_llm, "MANAGE_ACTION", None)
+    """Link to datasette-llm's Manage LLMs page, for actors who can open it."""
     url = None
-    if action is not None and await datasette.allowed(action=action, actor=actor):
+    if await datasette.allowed(action=LLM_MANAGE_ACTION, actor=actor):
         url = datasette.urls.path("/-/llm")
     return {"url": url}
 
