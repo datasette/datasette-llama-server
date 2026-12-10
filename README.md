@@ -106,7 +106,7 @@ The management page has a live dashboard for a running server: generation speed 
 
 ## Using the models with Datasette Agent
 
-Enabled models are registered with [LLM](https://llm.datasette.io/) with ids starting `llama-server/`, for example `llama-server/unsloth/Qwen3.5-4B-GGUF:Q4_K_M`. [datasette-llm](https://github.com/datasette/datasette-llm) offers them to Datasette Agent and to every other plugin that uses it. With datasette-llm's default settings they appear in Datasette Agent's model picker with no extra configuration.
+Enabled models are registered with [LLM](https://llm.datasette.io/) with ids starting `llama-server/`, for example `llama-server/unsloth/Qwen3.5-4B-GGUF:Q4_K_M`. [datasette-llm](https://github.com/datasette/datasette-llm) offers them to Datasette Agent and to every other plugin that uses it.
 
 The first prompt after Datasette starts takes longer, because llama-server and then the model have to load. A 4B model takes around half a minute the first time. With the default `--models-max 2`, two models can stay loaded; using a third unloads the least recently used one.
 
