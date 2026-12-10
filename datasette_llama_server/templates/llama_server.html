@@ -10,7 +10,7 @@
 <div class="llama-server" id="llama-server" data-api-base="{{ api_base }}">
   <header class="ls-page-head">
     <h1>Local model server</h1>
-    <p class="ls-lede">Run GGUF models on this machine with llama.cpp's <code>llama-server</code> and make them available to Datasette Agent.</p>
+    <p class="ls-lede">Run GGUF models on this machine with llama.cpp's <code>llama-server</code> and offer them to {% if agent_installed %}Datasette Agent and other plugins{% else %}Datasette plugins{% endif %} that use LLM.</p>
   </header>
 
   <p id="ls-announce" class="ls-announce" role="status" aria-live="polite"></p>
@@ -50,7 +50,7 @@
     <h2 id="ls-install-heading">Install a model</h2>
     <p id="ls-install-unavailable" class="ls-callout ls-callout-info" hidden></p>
     <div id="ls-install-body">
-      <p class="ls-muted">Datasette Agent needs a model that can call tools, so search only shows models whose chat template supports tool calls.</p>
+      <p class="ls-muted">{% if agent_installed %}Datasette Agent needs a model that can call tools, so search only shows{% else %}Search only shows{% endif %} models whose chat template supports tool calls.</p>
       <form id="ls-search-form" class="ls-field" role="search">
         <label for="ls-search-q" class="ls-label">Search Hugging Face</label>
         <div class="ls-input-row">

@@ -134,6 +134,23 @@ async def test_status_when_stopped_does_not_start(datasette_factory, fake_llama_
 
 
 @pytest.mark.asyncio
+async def test_status_links_to_manage_llms_when_allowed(
+    datasette_factory, fake_llama_server, monkeypatch
+):
+    import datasette_llm
+
+    from datasette_llama_server import MANAGE_ACTION
+
+    datasette = await make_datasette(datasette_factory, fake_llama_server.config())
+    # A datasette-llm with no Manage LLMs page
+    monkeypatch.delattr(datasette_llm, "MANAGE_ACTION", raising=False)
+    assert (await status(datasette))["llm"] == {"url": None}
+    # One that has it, guarded by an action this actor is allowed
+    monkeypatch.setattr(datasette_llm, "MANAGE_ACTION", MANAGE_ACTION, raising=False)
+    assert (await status(datasette))["llm"] == {"url": "/-/llm"}
+
+
+@pytest.mark.asyncio
 async def test_start_then_status_lists_models(datasette_factory, fake_llama_server):
     fake_llama_server.set_models(
         fake_model("unsloth/Qwen3.5-4B-GGUF:Q4_K_XL"),
@@ -504,3 +521,23 @@ async def test_external_status_does_not_reconnect_after_stop(
     before = len(server.fake.requests)
     assert (await status(datasette))["state"] != "running"
     assert len(server.fake.requests) == before
+
+
+@pytest.mark.asyncio
+async def test_datasette_agent_only_named_when_installed(
+    datasette_factory, fake_llama_server, monkeypatch
+):
+    from datasette_llama_server import views
+
+    datasette = await make_datasette(datasette_factory, fake_llama_server.config())
+    page = await datasette.client.get("/-/llama-server", actor=ROOT)
+    assert "Datasette Agent" in page.text
+
+    monkeypatch.setattr(views, "AGENT_MODULE", "not_installed_plugin")
+    page = await datasette.client.get("/-/llama-server", actor=ROOT)
+    assert page.status_code == 200
+    # The nav menu still links to the plugin, which really is installed here
+    content = page.text.split('id="llama-server"')[1]
+    assert "Datasette Agent" not in content
+    assert "Datasette plugins that use LLM" in content
+    assert (await status(datasette))["agent"] == {"installed": False, "url": None}

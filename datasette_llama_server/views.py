@@ -64,6 +64,20 @@ def _agent_info(datasette) -> dict:
     }
 
 
+async def _llm_info(datasette, actor) -> dict:
+    """Link to datasette-llm's Manage LLMs page, for actors who can open it.
+    datasette-llm is optional, and older releases have no such page."""
+    try:
+        import datasette_llm
+    except ImportError:
+        return {"url": None}
+    action = getattr(datasette_llm, "MANAGE_ACTION", None)
+    url = None
+    if action is not None and await datasette.allowed(action=action, actor=actor):
+        url = datasette.urls.path("/-/llm")
+    return {"url": url}
+
+
 def _with_size(model: dict, cache_dir) -> dict:
     model = dict(model)
     if model.get("size") is None:
@@ -83,7 +97,7 @@ def _with_size(model: dict, cache_dir) -> dict:
     return model
 
 
-async def build_status(datasette) -> dict:
+async def build_status(datasette, actor=None) -> dict:
     """Everything the page needs in one JSON document. Never starts the
     server; for an external server it checks whether it is still there."""
     manager = _manager(datasette)
@@ -121,6 +135,7 @@ async def build_status(datasette) -> dict:
             result["router"] = manager.status().get("router", result["router"])
     result["disk"] = disk_info(cache_dir)
     result["agent"] = _agent_info(datasette)
+    result["llm"] = await _llm_info(datasette, actor)
     return result
 
 
@@ -129,7 +144,10 @@ async def llama_server_page(request, datasette):
     return Response.html(
         await datasette.render_template(
             "llama_server.html",
-            {"api_base": datasette.urls.path("/-/llama-server/api/")},
+            {
+                "api_base": datasette.urls.path("/-/llama-server/api/"),
+                "agent_installed": _agent_info(datasette)["installed"],
+            },
             request=request,
         )
     )
@@ -144,7 +162,7 @@ async def api_status(request, datasette):
     if manager is not None:
         # The page is open: postpone the idle stop
         manager.note_page_open()
-    return Response.json(await build_status(datasette))
+    return Response.json(await build_status(datasette, request.actor))
 
 
 async def _read_json(request) -> tuple[dict | None, Response | None]:

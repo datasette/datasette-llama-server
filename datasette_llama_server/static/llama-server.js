@@ -998,7 +998,7 @@
         el(
           "p",
           {},
-          "This llama-server was started with a single model rather than in router mode, so models cannot be installed, loaded, unloaded or deleted here. You can still make its model available to Datasette Agent. To manage models here, run llama-server without a model argument."
+          "This llama-server was started with a single model rather than in router mode, so models cannot be installed, loaded, unloaded or deleted here. You can still enable its model in Datasette. To manage models here, run llama-server without a model argument."
         )
       );
     } else {
@@ -1006,19 +1006,27 @@
       router.replaceChildren();
     }
 
-    const enabled = status.enabled_models || [];
     const agent = status.agent || {};
-    const agentName = agent.installed && agent.url
-      ? el("a", { href: agent.url, text: "Datasette Agent" })
-      : "Datasette Agent";
+    // Enabling registers a model with LLM. datasette-llm then decides
+    // which plugins and users get it, so this promises no more than an offer.
+    // Datasette Agent and Manage LLMs are only named when they are there
+    const audience = agent.installed
+      ? [
+          agent.url ? el("a", { href: agent.url, text: "Datasette Agent" }) : "Datasette Agent",
+          " and other plugins that use LLM.",
+        ]
+      : ["Datasette plugins that use LLM."];
+    const llmUrl = (status.llm || {}).url;
     replace(
       $("ls-agent-note"),
       el(
         "p",
         {},
-        enabled.length
-          ? ["Models switched on below appear in ", agentName, "'s model picker."]
-          : ["Switch a model on to make it available to ", agentName, "."],
+        "Enabled models are offered to ",
+        audience,
+        llmUrl
+          ? [" ", el("a", { href: llmUrl, text: "Manage LLMs" }), " controls which of them each plugin can use."]
+          : null,
         " The first prompt after a restart takes longer, because llama-server and the model have to start."
       )
     );
@@ -1353,9 +1361,9 @@
 
   function enableSwitch(model, headingId) {
     const hint = model.missing
-      ? "Switch off to remove it from Datasette Agent"
+      ? "Switch off to remove it from Datasette"
       : model.enabled && model.usable === false
-        ? "Available once the download finishes"
+        ? "Takes effect once the download finishes"
         : null;
     return el(
       "label",
@@ -1371,14 +1379,14 @@
           action(
             on ? "enable" : "disable",
             { model: model.id },
-            (on ? "Made " + model.id + " available to Datasette Agent." : "Removed " + model.id + " from Datasette Agent.")
+            (on ? "Enabled " : "Disabled ") + model.id + "."
           );
         },
       }),
       el(
         "span",
         {},
-        "Available to Datasette Agent",
+        "Enabled in Datasette",
         hint ? el("span", { class: "ls-switch-hint", text: hint }) : null
       )
     );
@@ -1601,7 +1609,7 @@
   function renderSearchResults() {
     searchInstalledKey = installedRepos().join("\n");
     const installed = new Set(installedRepos());
-    // Datasette Agent needs tool calling, so other models are never offered
+    // Search is for models an agent can drive, so ones without tool calling are never offered
     const shown = searchResults.filter(supportsTools);
     $("ls-search-status").textContent = shown.length
       ? shown.length + " model" + (shown.length === 1 ? "" : "s") + "."
