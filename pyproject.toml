@@ -11,6 +11,7 @@ classifiers=[
 requires-python = ">=3.11"
 dependencies = [
     "datasette>=1.0a44",
+    "datasette-llm>=0.3a0",
     "httpx2>=2.0",
     "llm>=0.38",
 ]
@@ -18,7 +19,6 @@ dependencies = [
 [dependency-groups]
 dev = [
     "datasette-agent>=0.7a1",
-    "datasette-llm>=0.1a11",
     "pytest",
     "pytest-asyncio",
 ]
